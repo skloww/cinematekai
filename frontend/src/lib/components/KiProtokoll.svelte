@@ -41,7 +41,7 @@
   }
 </script>
 
-<section class="ki-protokoll" aria-labelledby="ki-protokoll-titel">
+<section class="ki-protokoll" id="ki-protokoll" aria-labelledby="ki-protokoll-titel">
   <div class="kopfzeile">
     <h2 id="ki-protokoll-titel">{t('kiprotokoll.titel')}</h2>
     <label class="zeitraum">
@@ -129,7 +129,7 @@
 </section>
 
 <style>
-  .ki-protokoll { margin-top: 32px; }
+  .ki-protokoll { margin-top: 32px; scroll-margin-top: calc(var(--topbar-h, 61px) + 16px); }
   .kopfzeile {
     display: flex; align-items: baseline; justify-content: space-between;
     gap: 12px; flex-wrap: wrap;

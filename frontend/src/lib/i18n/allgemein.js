@@ -2,6 +2,9 @@
    Texte stehen im Wörterbuch der jeweiligen Seite. */
 export default {
   de: {
+    ausgeblendetBis: 'Ausgeblendet bis {datum} – taucht so lange nicht in deinen Vorschlägen auf.',
+    wiederEinblenden: 'Wieder einblenden',
+    einblendenFehler: 'Konnte nicht wieder eingeblendet werden.',
     sprache: 'Sprache',
     laden: 'Lade …',
     speichern: 'Speichern',
@@ -16,6 +19,9 @@ export default {
     fehlerStatus: 'Fehler {status}',
   },
   en: {
+    ausgeblendetBis: 'Hidden until {datum} – it stays out of your suggestions until then.',
+    wiederEinblenden: 'Show again',
+    einblendenFehler: "Couldn't show it again.",
     sprache: 'Language',
     laden: 'Loading …',
     speichern: 'Save',

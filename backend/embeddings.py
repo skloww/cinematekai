@@ -1279,6 +1279,51 @@ def search_by_text(query: str, k: int = 15, exclude_ids: list[str] | None = None
     return items
 
 
+def titel_aehnlichkeiten(item_id: str) -> dict[str, float] | None:
+    """Kosinus-Aehnlichkeit des gespeicherten Vektors von ``item_id`` zu allen
+    anderen Eintraegen der Sammlung (Dokument zu Dokument, ohne neue
+    Einbettung). None, wenn der Titel keinen Vektor hat."""
+    _, filme, _ = _stand()
+    try:
+        v = filme.vektor(item_id)
+        if v is None:
+            return None
+        ids, sims = filme.aehnlichkeiten(v)
+    except Exception as e:
+        log.warning("Aehnlichkeiten zu %s nicht berechnet: %s", item_id, e)
+        return None
+    return {ids[i]: float(sims[i]) for i in range(len(ids)) if ids[i] != item_id}
+
+
+def text_scores(query: str, ids: Iterable[str]) -> dict[str, float]:
+    """Kosinus-Aehnlichkeit einer Nutzeranfrage zu bestimmten Titeln - dieselbe
+    Zahl, die search_by_text als ``score`` liefern wuerde. Fuer Titel, die
+    ausserhalb des Suchfensters liegen, aber aus einem anderen Grund in Frage
+    kommen (Stimmungssuche: Wort aus der Anfrage steht in der Handlung).
+    Titel ohne Vektor fehlen in der Antwort."""
+    import numpy as np
+    ids = [i for i in ids if i]
+    if not ids:
+        return {}
+    modell, filme, _ = _stand()
+    try:
+        vec = np.asarray(_einbetten_mit(anbieter.praefix_anfrage(query, modell), modell),
+                         dtype=np.float32)
+    except Exception as e:
+        log.warning("Query embedding failed: %s", e)
+        return {}
+    norm = float(np.linalg.norm(vec))
+    if not norm:
+        return {}
+    vec = vec / norm
+    out = {}
+    for i in ids:
+        v = filme.vektor(i)
+        if v is not None and v.size == vec.size:
+            out[i] = round(float(v @ vec), 3)
+    return out
+
+
 def collection_count() -> int:
     """Number of items in the movie collection of the current model."""
     return _stand()[1].anzahl()
@@ -1419,6 +1464,42 @@ def embed_user_profile(user_id: int, query_text: str) -> bool:
         _user_profiles.schreiben(str(user_id), vec, None, text)
     _aehnlichkeiten_verwerfen()
     return True
+
+
+def profil_entfernen(user_id: int) -> int:
+    """Profilvektor einer Person loeschen, wenn ihr Konto entfernt wird - aus
+    ALLEN Profilsammlungen, auch denen frueherer Modelle (ein Wechsel zurueck
+    holte sie sonst wieder hervor). Bis 1.2.0 vergab SQLite die interne ID
+    eines entfernten Kontos neu, und ein spaeter angelegtes Konto bekam die
+    Passungswerte aus dem Geschmack der entfernten Person; seitdem geht es
+    darum, dass vom Konto nichts zurueckbleibt (konten.py). Rueckgabe: Zahl
+    der geloeschten Vektoren."""
+    n = 0
+    with _sammlung_lock:
+        for name in _speicher.sammlungen():
+            if name == "user_profiles" or name.startswith("user_profiles__"):
+                n += _speicher.sammlung(name).loeschen([str(user_id)])
+    _aehnlichkeiten_verwerfen()
+    return n
+
+
+def profile_ohne_konto(konten: set[int], hoechste: int) -> int:
+    """Profilvektoren von Konten loeschen, die es nicht mehr gibt (aus allen
+    Profilsammlungen) - etwa, wenn der naechtliche Auftrag ein Profil noch
+    einbettete, waehrend das Konto entfernt wurde. Nur IDs bis ``hoechste``
+    (siehe konten.reste_entfernen). Rueckgabe: Zahl der geloeschten Vektoren."""
+    n = 0
+    with _sammlung_lock:
+        for name in _speicher.sammlungen():
+            if name == "user_profiles" or name.startswith("user_profiles__"):
+                sammlung = _speicher.sammlung(name)
+                weg = [i for i in sammlung.ids()
+                       if i.isdigit() and int(i) not in konten and int(i) <= hoechste]
+                if weg:
+                    n += sammlung.loeschen(weg)
+    if n:
+        _aehnlichkeiten_verwerfen()
+    return n
 
 
 # ── Zwischenspeicher fuer profile_all_similarities ─────────────────────────

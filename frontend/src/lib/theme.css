@@ -143,6 +143,37 @@ button { font-family: var(--font-ui); }
   }
 }
 
+/* ——— Gemeinsame Regeln seit dem Redesign 12/2026 ———
+   Gold gibt es nur noch fuer die Hauptaktion (Abspielen), fuer KI und fuer
+   die Passung. "%" bedeutet ueberall Passung zum eigenen Geschmack — nichts
+   anderes. Deshalb steht sie an jeder Stelle in derselben Gestalt: diese
+   Pille. Global, weil Hero, Kacheln, Poster und Detailseite sie teilen. */
+.passung {
+  display: inline-flex; align-items: center; flex: none;
+  height: 22px; padding: 0 9px; box-sizing: border-box;
+  border-radius: var(--r-full);
+  background: rgba(12, 12, 15, 0.82); border: 1px solid var(--gold-ring);
+  color: var(--gold-bright);
+  font-family: var(--font-ui); font-size: 12px; font-weight: 600;
+  letter-spacing: 0.02em; line-height: 1; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Schilder auf Bildern (Fortschritt, "Staffel 1 ist da", "Teil 2 von 5"):
+   immer oben links, immer gleich, neutral statt gold. 12px bleibt die
+   Untergrenze fuer Beschriftungen; kleiner wirken sie durch normale statt
+   Versal-Schreibung und knappes Polster. */
+.schild {
+  position: absolute; top: var(--s-2); left: var(--s-2); z-index: 1;
+  max-width: calc(100% - 2 * var(--s-2)); box-sizing: border-box;
+  padding: 2px 7px; border-radius: var(--r-sm);
+  background: rgba(8, 8, 10, 0.78); backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: var(--text); font-family: var(--font-ui);
+  font-size: 12px; font-weight: 500; line-height: 1.45;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 /* Zeichen wie ♥ und ▶ sind im Unicode-Standard zugleich Schrift- und
    Emoji-Zeichen. Ohne Vorgabe ersetzen iOS und viele Androids sie durch ein
    buntes Bild — der goldene Abspielen-Knopf bekaeme ein blaues Kaestchen.

@@ -25,7 +25,7 @@
            onerror={() => (failed = true)} />
     {/if}
 
-    {#if badge}<span class="badge" class:strong={badgeStrong}>{badge}</span>{/if}
+    {#if badge}<span class="schild" class:stark={badgeStrong}>{badge}</span>{/if}
 
     <div class="play"><span aria-hidden="true">▶︎</span></div>
 
@@ -75,26 +75,15 @@
     box-shadow: var(--elev-2);
   }
 
-  /* 12px ist die Untergrenze, die fuer alle Beschriftungen gilt — hier stand
-     10px. "REIHE · TEIL 2" ist das laengste Etikett; mit knapperem Sperrsatz
-     und Polster passt es auch auf die 260px schmale Karte des Handys, die
-     Deckelung faengt alles Laengere ab. */
-  .badge {
-    position: absolute; top: var(--s-2); left: var(--s-2);
-    font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase;
-    padding: 3px 7px; border-radius: var(--r-sm);
-    background: rgba(8, 8, 10, 0.8); color: var(--accent);
-    backdrop-filter: blur(6px);
-    max-width: calc(100% - 2 * var(--s-2)); box-sizing: border-box;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .badge.strong { background: var(--accent); color: var(--bg); font-weight: 600; }
+  /* Das Schild steht in theme.css (.schild), fuer alle Karten gleich. */
+  .schild.stark { font-weight: 600; }
 
   .bar {
     position: absolute; left: 0; right: 0; bottom: 0;
     height: 3px; background: rgba(255, 255, 255, 0.18);
   }
-  .bar i { display: block; height: 100%; background: var(--accent); }
+  /* Fortschritt hell statt gold — Gold bleibt Abspielen, KI und Passung. */
+  .bar i { display: block; height: 100%; background: var(--text); opacity: 0.85; }
 
   .t {
     font-size: 14px; font-weight: 500; margin-top: var(--s-3);

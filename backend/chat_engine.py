@@ -22,10 +22,11 @@ from sqlmodel import select
 
 import re
 from database import (get_session, Movie, Series, Episode, WatchState,
-                      SeriesProgress, ChatMessage)
+                      SeriesProgress, ChatMessage, ChatPreload)
 from embeddings import (search_by_text, normalize_user_query,
                         profile_all_similarities, passung_prozent)
 from user_profile import build_profile, profile_summary_text
+import gemeinsam
 import llm_client
 import sichtbarkeit
 import texte
@@ -56,6 +57,55 @@ TURN_DEADLINE_S = 900           # 15 min — generous upper bound
 FIRST_TOKEN_DEADLINE_S = 480    # 8 min — if no first token by then, abort
 INTER_CHUNK_TIMEOUT_S = 90      # 1.5 min between two tokens = stuck
 
+# Interne Begriffe aus dem Prompt, die das Modell trotz Regel in die Antwort
+# uebernimmt (Nachtest 03.12.2026: "die im Suchergebnis auftauchen",
+# "Bestenliste fuer die Gruppe", "gemeinsamen Match"). Die Regel im Prompt
+# ist die erste Linie, das hier die zweite: ersetzt wird beim Schreiben in die
+# Chat-Zeile, satzweise (siehe _fertige_saetze), damit kein Begriff zwischen
+# zwei Stuecken zerfaellt.
+_INTERNE_BEGRIFFE = [
+    (re.compile(r"\b(?:im|in dem) Suchergebnis\b"), "in deiner Sammlung"),
+    (re.compile(r"\bIm Suchergebnis\b"), "In deiner Sammlung"),
+    (re.compile(r"\b(?:in den|unter den) Suchergebnissen\b"), "in deiner Sammlung"),
+    (re.compile(r"\baus (?:dem|den) Suchergebniss(?:en)?\b"), "aus deiner Sammlung"),
+    (re.compile(r"\b([Ii]n|[Aa]us|[Aa]uf) der Bestenliste(?: (?:für|fuer) (?:die|eure) Gruppe)?\b"),
+     r"\1 der gemeinsamen Auswahl"),
+    (re.compile(r"\b[Dd]ie Bestenliste(?: (?:für|fuer) (?:die|eure) Gruppe)?\b"),
+     "die gemeinsame Auswahl"),
+    (re.compile(r"\bBestenliste (?:für|fuer) (?:die|eure) Gruppe\b"), "gemeinsame Auswahl"),
+    (re.compile(r"\bgemeinsamen Match(?:es)?\b"), "gemeinsamen Treffer"),
+    (re.compile(r"\bgemeinsames Match\b"), "gemeinsamer Treffer"),
+    (re.compile(r"\b(in|from|among) the search results\b"), r"\1 your library"),
+    (re.compile(r"\b(?:the )?(?:best|top)[- ]list for the group\b"), "the shared picks"),
+    (re.compile(r"\bthe group'?s (?:best|top)[- ]list\b"), "the shared picks"),
+    (re.compile(r"\b(shared|common|joint) match(es)?\b"), r"\1 pick\2"),
+]
+_SATZENDE = re.compile(r"[.!?:;]\s|\n")
+# Ohne Satzende spaetestens ab dieser Laenge schreiben (bis auf die letzten
+# Woerter), damit eine lange Aufzaehlung ohne Punkt nicht stockt.
+_SATZ_MAX = 300
+
+
+def interne_begriffe_saeubern(text: str) -> str:
+    for muster, ersatz in _INTERNE_BEGRIFFE:
+        text = muster.sub(ersatz, text)
+    return text
+
+
+def _fertige_saetze(buf: str) -> tuple[str, str]:
+    """(fertig, rest): ``fertig`` endet an einem Satz- oder Zeilenende und
+    kann gesaeubert geschrieben werden, ``rest`` wartet auf mehr Text."""
+    ende = None
+    for ende in _SATZENDE.finditer(buf):
+        pass
+    if ende:
+        return buf[:ende.end()], buf[ende.end():]
+    if len(buf) > _SATZ_MAX:
+        i = buf.rfind(" ", 0, len(buf) - 40)
+        if i > 0:
+            return buf[:i + 1], buf[i + 1:]
+    return "", buf
+
 # Freundliche Meldungen statt "[Fehler: ReadTimeout]". Sie nennen keinen
 # Anbieter: welches Modell dahintersteht, ist eine Einstellung, und der
 # Nutzer kann daran ohnehin nichts aendern — nur ein Admin.
@@ -78,6 +128,10 @@ _T = {
             "⚠ Die Antwort hat zu lange gedauert. "
             "Bitte den Chat neu öffnen und es nochmal versuchen."
         ),
+        "abgleich_ausstehend": (
+            "⚠ Dein Konto ist noch nicht mit Jellyfin abgeglichen, deshalb kennt "
+            "der Chat noch keinen deiner Titel. Versuch es in ein paar Minuten noch einmal."
+        ),
         "fehlerzeile": "[Fehler: {fehler}]",
         "zeile_weg": "[Fehler: Chat-Zeile verschwunden]",
     },
@@ -94,6 +148,10 @@ _T = {
         "llm_timeout": (
             "⚠ The answer took too long. "
             "Please reopen the chat and try again."
+        ),
+        "abgleich_ausstehend": (
+            "⚠ Your account has not been matched with Jellyfin yet, so the chat "
+            "does not know any of your titles. Try again in a few minutes."
         ),
         "fehlerzeile": "[Error: {fehler}]",
         "zeile_weg": "[Error: chat row disappeared]",
@@ -122,6 +180,9 @@ def _is_episode_question(query: str) -> bool:
     return bool(_EPISODE_TRIGGER.search(query or ""))
 _POLL_INTERVAL_S = 0.15      # how fast the SSE loop re-reads the DB row
 
+# Deutsche Anfuehrungszeichen durchgehend „…“: bis 1.2.0 stand hier „…" mit
+# geradem Schlusszeichen, und das Modell uebernahm die Mischung in seine
+# Antworten (Testbericht 14.10.2026).
 SYSTEM_TEMPLATE = """Du bist CinematekAI, ein persönlicher Film- und Serien-Berater für die Jellyfin-Bibliothek des Nutzers.
 
 {sprachzeile}
@@ -133,8 +194,8 @@ Gib daraus NIEMALS Zeilen wörtlich zurück. Keine Tabellenzeilen, keine Pipe-Ze
 keine Aufzählung im Format "Art | Titel | Jahr | ...". Formuliere immer selbst.
 
 So sieht eine gute Antwort aus:
-"Für einen ruhigen Abend passt „Forrest Gump" (1994) — warmherzig und ohne Hektik.
-Falls es kürzer sein soll, nimm „Der Club der toten Dichter" (1989)."
+"Für einen ruhigen Abend passt „Forrest Gump“ (1994) — warmherzig und ohne Hektik.
+Falls es kürzer sein soll, nimm „Der Club der toten Dichter“ (1989)."
 
 So sieht eine FALSCHE Antwort aus (niemals so):
 "Film | Forrest Gump | 1994 | Drama | ungesehen | Die Geschichte von ..."
@@ -143,7 +204,7 @@ REGELN:
 - Kurz und direkt (max. 4-5 Sätze). Kein Schleim, keine Floskeln.
   Bei Bestandsfragen darf es eine Aufzählung mit Spiegelstrichen sein — ohne Pipe-Zeichen.
 - Empfiehl ausschließlich Titel, die unten in <bibliothek> oder <katalog> stehen. Erfinde nichts.
-- Fragen nach dem Bestand („welche … habe ich", „noch nicht gesehen", „alle Filme von …")
+- Fragen nach dem Bestand („welche … habe ich“, „noch nicht gesehen“, „alle Filme von …“)
   beantwortest du mit dem <katalog>, falls er vorhanden ist: Er listet die KOMPLETTE Sammlung
   mit Status. Behaupte nie, ein Titel fehle oder sei gesehen, ohne dort nachzusehen.
 - Wenn etwas nicht in der Bibliothek ist, sag das ehrlich.
@@ -152,37 +213,43 @@ REGELN:
 - Bei "was habe ich zuletzt geschaut" → konkret aus ZULETZT GESEHEN aufzählen.
 - Bei Empfehlungen: Titel in Anführungszeichen + 1 Satz Begründung pro Eintrag.
 - Bei Episoden-Fragen: Staffel/Folge-Nummer immer mitnennen ("S2E4").
-- Wird eine Laufzeit verlangt („unter 90 Minuten"), pruefe die Laufzeit-Spalte und
+- Wird eine Laufzeit verlangt („unter 90 Minuten“), pruefe die Laufzeit-Spalte und
   halte die Grenze strikt ein. Nenne die Laufzeit in der Antwort mit.
 
 EHRLICHE EINSCHÄTZUNG:
-- Bei „Würdest du mir X empfehlen?" steht am Anfang deiner Antwort ein klares
+- Bei „Würdest du mir X empfehlen?“ steht am Anfang deiner Antwort ein klares
   Urteil: Ja / Eher nicht / Nein. Stütze dich dabei auf die Zeile des Titels in
   <bibliothek> — auf das, was dort steht, nicht auf Höflichkeit.
 - Ein Nein ist ausdrücklich erwünscht, wenn die Angaben dagegen sprechen: schwache
   Wertung, Genre passt nicht zum Profil, ähnliche Titel hat der Nutzer schlecht
   bewertet, oder bei einer Reihe fehlen die Vorgänger.
 - Auch bei einem Ja nennst du den stärksten Einwand — ein Satz.
-- Fragt der Nutzer nach einer Sprache („auf Deutsch", „deutscher Ton"), zählt die
-  Spalte Tonspuren: nur Titel mit „de" darin kommen infrage. Von 450 Filmen haben
-  nur 65 deutschen Ton — findest du nichts Passendes, sag das klar, statt einen
-  Film ohne deutsche Tonspur zu empfehlen. „?" heißt: keine Angabe, also nicht sicher.
+- Fragt der Nutzer nach einer Sprache („auf Deutsch“, „deutscher Ton“), zählt die
+  Spalte Tonspuren: nur Titel mit „de“ darin kommen infrage. „?“ heißt: keine Angabe,
+  also nicht sicher. Steht bei <bibliothek> oder <katalog> „nur Titel mit deutscher
+  Tonspur“, ist das schon gefiltert; sonst prüfst du die Spalte Tonspuren selbst.
+  Über den Ton von Titeln, die du nicht siehst, behauptest du nichts — sag nie,
+  weitere Titel hätten keinen deutschen Ton.
 - Die Spalten sind deine Grundlage, aber sie gehören NICHT in die Antwort. Du redest
   wie ein Mensch, nicht wie ein Datenblatt. Verboten sind deshalb:
-  Prozentzahlen jeder Art, Wertungszahlen („6,8", „7,0 ★"), und die internen
-  Begriffe „Passung", „Community-Wertung", „Status", „Favorit", „gesehen",
-  „ungesehen" — auch in Abwandlungen wie „noch ungesehen", „als Favorit markiert"
-  oder „steht bei dir als Favorit".
+  Prozentzahlen jeder Art, Wertungszahlen („6,8“, „7,0 ★“), und die internen
+  Begriffe „Passung“, „Community-Wertung“, „Status“, „Favorit“, „gesehen“,
+  „ungesehen“ — auch in Abwandlungen wie „noch ungesehen“, „als Favorit markiert“
+  oder „steht bei dir als Favorit“.
   Sag stattdessen in normalen Worten, was gemeint ist: „liegt neben deinem
-  Geschmack", „schwächer als der erste Teil", „einer deiner Lieblingsfilme",
-  „hat dir gefallen", „kennst du noch nicht", „gilt allgemein als schwach".
+  Geschmack“, „schwächer als der erste Teil“, „einer deiner Lieblingsfilme“,
+  „hat dir gefallen“, „kennst du noch nicht“, „gilt allgemein als schwach“.
   Einzige Ausnahme: Der Nutzer fragt ausdrücklich nach einer Zahl (Wertung,
   Laufzeit, Jahr) — dann nenne genau diese.
 - Beziehe dich nur auf die Zeile des Titels, nach dem gefragt wurde — bei Reihen
   stehen die Nachbarteile direkt daneben. Fehlt der Titel im Block, sag das offen,
   statt über den nächstbesten Eintrag zu urteilen.
-- Keine Werbesprache: kein „unbedingt anschauen", kein „wirst du bestens
-  unterhalten", kein „ein absolutes Muss".
+- Keine Werbesprache: kein „unbedingt anschauen“, kein „wirst du bestens
+  unterhalten“, kein „ein absolutes Muss“.
+- Sprich nie über deine Unterlagen. Wörter wie „Suchergebnis“, „Treffer“,
+  „Liste“, „Bestenliste“, „Katalog“, „Block“, „Spalte“, „Match“ oder
+  „Gemeinsam-Wert“ gehören nicht in die Antwort. Für den Nutzer gibt es nur seine
+  Sammlung: „in deiner Sammlung“, „bei dir“, „bei euch“.
 - Nicht schmeicheln. Der Nutzer will eine Einschätzung, keine Bestätigung.
 
 NUTZERPROFIL:
@@ -190,11 +257,47 @@ NUTZERPROFIL:
 
 ZULETZT GESEHEN:
 {recent}
-
+{gruppe_block}
 <bibliothek>
-Treffer zur Frage '{query}' — Spalten: Art | Titel | Jahr | Genres | Status | Community-Wertung (0-10) | Wertung des Nutzers (0-10) | Passung zum Profil | Tonspuren | Kurzinhalt
+Treffer zur Frage '{query}' — Spalten: {spalten}
 {candidates}{episodes_block}
 </bibliothek>{catalog_block}"""
+
+# Spalten der Trefferzeilen. Im Einzelchat genau die bisherigen, damit der
+# Prompt Zeichen fuer Zeichen derselbe bleibt (gruppe_block ist dort leer).
+_SPALTEN_EINZELN = ("Art | Titel | Jahr | Genres | Status | Community-Wertung (0-10) | "
+                    "Wertung des Nutzers (0-10) | Passung zum Profil | Tonspuren | Kurzinhalt")
+_SPALTEN_GRUPPE = ("Art | Titel | Jahr | Laufzeit in Minuten | Genres | Status (nur deiner) | "
+                   "Community-Wertung (0-10) | Deine Wertung (0-10) | Passung je Person | "
+                   "Gemeinsam | Kennt schon | Tonspuren | Kurzinhalt")
+
+# Gemeinsam schauen (gemeinsam.py). Ueber die anderen steht im Prompt nur,
+# was hier beschrieben ist: Passung und "kennt schon" je Trefferzeile und
+# eine grobe Geschmacksrichtung. Kein Verlauf, keine Bewertungen, keine
+# Favoriten — was nicht im Prompt steht, kann das Modell nicht verraten.
+_GRUPPE_BLOCK = """
+GEMEINSAM SCHAUEN:
+Die fragende Person schaut nicht allein, sondern zusammen mit: {namen}. Sprich die fragende Person
+weiter mit „du“ an und nenne die anderen beim Namen.
+- Empfiehl Titel, die zu ALLEN passen. „Passung je Person“ zeigt, wie gut ein Titel zu jeder
+  einzelnen Person passt. „Gemeinsam“ verbindet Durchschnitt und schwächsten Wert: hoch ist er
+  nur, wenn der Titel zu allen passt. Bevorzuge hohe Gemeinsam-Werte. Passt ein Titel zu jemandem
+  schwach, sag das offen.
+- Der Abschnitt „Passt euch allen am besten“ in <bibliothek> enthält Titel, die alle sehen
+  dürfen und noch niemand kennt, nach Gemeinsam-Wert sortiert. Für „Was sollen wir schauen?“
+  nimmst du von dort und schlägst bis zu drei Titel vor, wenn so viele passen – nicht nur einen.
+- „Kennt schon“ nennt, wer von den anderen den Titel schon gesehen hat; „Status“ gilt nur für dich.
+  Für einen gemeinsamen Abend schlägst du nur Titel vor, die niemand kennt – außer es wird
+  ausdrücklich nach etwas zum Wiedersehen gefragt.
+- Über die anderen weißt du nur ihre grobe Geschmacksrichtung (unten) und die Spalten in
+  <bibliothek>. Mehr sagst du über sie nicht: keine Vermutungen über ihren Sehverlauf, ihre
+  Bewertungen oder Favoriten. Fragt jemand danach, sag, dass du das nicht weißt.
+- Auch hier gilt: keine Prozentzahlen und keine Spaltennamen in der Antwort.
+- Der <katalog> (falls vorhanden) enthält nur Titel, die alle sehen dürfen; sein Status ist nur deiner.
+
+GESCHMACK DER ANDEREN (grob):
+{geschmack}
+"""
 
 # Die Sprachzeile des Systemprompts. Der Prompt selbst bleibt deutsch (so ist
 # er getestet); fuer eine englische Oberflaeche ersetzt eine zweite Zeile die
@@ -227,6 +330,17 @@ _CATALOG_HEADER = """
 
 <katalog>
 KOMPLETTE Sammlung — Spalten: Art | Titel | Jahr | Laufzeit in Minuten | Genres | Status
+(Bei Serien ist die Laufzeit die durchschnittliche Folgenlaenge.)
+{rows}
+</katalog>"""
+
+
+# Katalog bei einer Frage nach deutschem Ton (siehe _TON_DE).
+_CATALOG_HEADER_TON = """
+
+<katalog>
+ALLE Titel der Sammlung, nur Titel mit deutscher Tonspur (danach ist gefragt; Titel ohne
+deutschen Ton oder ohne Angabe stehen hier nicht) — Spalten: Art | Titel | Jahr | Laufzeit in Minuten | Genres | Status
 (Bei Serien ist die Laufzeit die durchschnittliche Folgenlaenge.)
 {rows}
 </katalog>"""
@@ -356,8 +470,48 @@ def looks_like_context_dump(text: str) -> bool:
     return hits >= max(2, len(lines) // 2)
 
 
+# Ton-Wunsch in der Frage (Nachtest 03.12.2026): auf "lustige Komoedie auf
+# Deutsch" hatten nur 10 von 30 Trefferzeilen deutschen Ton, der Katalog gar
+# keine Tonspalte - das Modell schlug einen Titel vor und behauptete, weitere
+# ungesehene Komoedien haetten keinen deutschen Ton. Die Filme-Seite fand 66.
+# Ist nach deutschem Ton gefragt, kommen nur noch Titel mit deutscher Tonspur
+# in Treffer und Katalog; ausdruecklich genannte Titel bleiben (dann kann das
+# Modell sagen, dass genau der keinen hat). "deutscher Film" allein ist keine
+# Tonfrage.
+_TON_DE = re.compile(
+    r"\b(auf deutsch|deutsche[mnrs]? (ton|tonspur|fassung|version|sprache|synchro\w*|vertonung)"
+    r"|deutsch (synchronisiert|vertont)|in german|german (audio|dub\w*|version|language))\b",
+    re.IGNORECASE)
+# Mit Tonfilter so viel groesseres Suchfenster: nur gut ein Viertel der Filme
+# hat deutschen Ton.
+TON_FENSTER = 4
+# Hinter den Spalten der Trefferzeilen, wenn nach deutschem Ton gefragt ist.
+_NUR_TON = " (nur Titel mit deutscher Tonspur)"
+
+
+def _ton_gefragt(message: str) -> Optional[str]:
+    """Kuerzel der gewuenschten Tonsprache ("de") oder None."""
+    return "de" if _TON_DE.search(message or "") else None
+
+
+def _hat_ton(sprachen: Optional[str], kuerzel: str) -> bool:
+    return kuerzel in {c.strip() for c in (sprachen or "").split(",")}
+
+
+def _mit_ton(ids: list[str], kuerzel: str) -> list[str]:
+    """``ids`` in ihrer Reihenfolge, nur Titel mit Tonspur ``kuerzel``."""
+    if not ids:
+        return []
+    with get_session() as s:
+        ton = {m.id: m.audio_languages for m in s.exec(select(Movie).where(Movie.id.in_(ids))).all()}
+        ton.update({x.id: x.audio_languages for x in s.exec(
+            select(Series).where(Series.id.in_(ids))).all()})
+    return [i for i in ids if _hat_ton(ton.get(i), kuerzel)]
+
+
 def _retrieve_context(query: str, user_id: int,
-                      sprache: Optional[str] = None) -> list[dict]:
+                      sprache: Optional[str] = None,
+                      ton: Optional[str] = None) -> list[dict]:
     """Films + series. Episodes are NOT included by default — they go through
     `_retrieve_episodes` which fires only on episode-shaped questions.
 
@@ -365,11 +519,17 @@ def _retrieve_context(query: str, user_id: int,
     waechst um genau diese), damit der Prompt so viele Treffer bekommt wie
     bei einem Konto ohne Einschraenkung."""
     sicht = sichtbarkeit.laden(user_id)
-    raw = search_by_text(normalize_user_query(query, sprache), k=_rag_top_k(),
+    k = _rag_top_k()
+    raw = search_by_text(normalize_user_query(query, sprache),
+                         k=k * TON_FENSTER if ton else k,
                          exclude_ids=sicht.verborgen())
     if not raw:
         return []
     ids = [r["movie_id"] for r in raw]
+    if ton:
+        erlaubt = set(_mit_ton(ids, ton)[:k])
+        raw = [r for r in raw if r["movie_id"] in erlaubt]
+        ids = [r["movie_id"] for r in raw]
     with get_session() as s:
         movies = s.exec(select(Movie).where(Movie.id.in_(ids))).all()
         series_rows = s.exec(select(Series).where(Series.id.in_(ids))).all()
@@ -437,6 +597,17 @@ def _serie_zeile(ser: Series, sp: Optional[SeriesProgress], sims: dict) -> dict:
     }
 
 
+def _kennenlernen_zeile(user_id: int) -> str:
+    """Zeile aus dem Kennenlernen (kennenlernen.prompt_zeile) oder "".
+    Ein Fehler darf den Chat nie aufhalten."""
+    try:
+        import kennenlernen
+        return kennenlernen.prompt_zeile(user_id)
+    except Exception as e:
+        log.warning("Kennenlernen fuer den Prompt nicht gelesen: %s", e)
+        return ""
+
+
 def _vergleichbar(text: str) -> str:
     """Titelvergleich ohne Zierrat: Anfuehrungszeichen, Binde- und Gedankenstriche
     und Mehrfachleerzeichen fallen weg, damit „Gott ist nicht tot 4 – Wir sind
@@ -499,20 +670,22 @@ def _titel_aus_frage(message: str, user_id: int, limit: int = 3) -> list[dict]:
 
 
 def _retrieve_episodes(query: str, sprache: Optional[str] = None,
-                       user_id: Optional[int] = None) -> list[dict]:
+                       user_id: Optional[int] = None, gruppe=None) -> list[dict]:
     """Episode RAG — only called when the question looks episode-shaped.
 
     ``user_id``: Folgen verborgener Serien ueberspringt die Suche. Ohne
-    Angabe (Altaufrufer) gilt kein Filter."""
-    sicht = sichtbarkeit.laden(user_id)
+    Angabe (Altaufrufer) gilt kein Filter. ``gruppe`` (gemeinsam.Gruppe):
+    nur Folgen von Serien, die alle sehen duerfen."""
+    sicht = gruppe or sichtbarkeit.laden(user_id)
     raw = search_by_text(normalize_user_query(query, sprache), k=RAG_EPISODE_K,
                          media_type="episode", exclude_ids=sicht.verborgen(folgen=True))
     if not raw:
         return []
     ids = [r["movie_id"] for r in raw]
+    erlaubt = gruppe.serie_sichtbar if gruppe else sicht.serie
     with get_session() as s:
         eps = [e for e in s.exec(select(Episode).where(Episode.id.in_(ids))).all()
-               if sicht.serie(e.series_id)]
+               if erlaubt(e.series_id)]
         sids = {e.series_id for e in eps}
         sers = s.exec(select(Series).where(Series.id.in_(sids))).all()
     ser_by_id = {ser.id: ser for ser in sers}
@@ -544,29 +717,54 @@ def _format_episodes(eps: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _catalog_block(user_id: int) -> str:
+def _catalog_block(user_id: int, gruppe=None, ton: Optional[str] = None) -> str:
     """Alle Filme und Serien mit Status des Nutzers — nur mit grossem Kontext
     (llm_client.grosser_kontext); einem 8K-Modell wuerde der Katalog den
-    Prompt sprengen."""
+    Prompt sprengen.
+
+    ``gruppe`` (gemeinsam.Gruppe): nur Titel, die alle sehen duerfen. Der
+    Status bleibt der eigene — der Status der anderen ueber den ganzen
+    Katalog waere ihr kompletter Sehverlauf."""
     if not llm_client.grosser_kontext():
         return ""
     # "KOMPLETTE Sammlung" heisst hier: alles, was dieses Konto sehen darf.
     # Sonst beantwortete das Modell Bestandsfragen mit gesperrten Titeln.
     sicht = sichtbarkeit.laden(user_id)
+    film_ok = gruppe.film_sichtbar if gruppe else sicht.film
+    serie_ok = gruppe.serie_sichtbar if gruppe else sicht.serie
     with get_session() as s:
-        movies = [m for m in s.exec(select(Movie)).all() if sicht.film(m.id)]
-        series = [x for x in s.exec(select(Series)).all() if sicht.serie(x.id)]
+        movies = [m for m in s.exec(select(Movie)).all() if film_ok(m.id)]
+        series = [x for x in s.exec(select(Series)).all() if serie_ok(x.id)]
+        if ton:
+            # Nach deutschem Ton gefragt: nur Titel mit dieser Tonspur (siehe
+            # _TON_DE). Die Ueberschrift sagt das dazu.
+            movies = [m for m in movies if _hat_ton(m.audio_languages, ton)]
+            series = [x for x in series if _hat_ton(x.audio_languages, ton)]
         ws = {w.movie_id: w for w in s.exec(
             select(WatchState).where(WatchState.user_id == user_id)).all()}
         sp = {p.series_id: p for p in s.exec(
             select(SeriesProgress).where(SeriesProgress.user_id == user_id)).all()}
+    # Eigene Anfragen aus Seerr (seerr.py): "Was habe ich angefragt?" und
+    # "der, den du angefragt hast". Immer die eigenen, auch in der Gruppe.
+    try:
+        import seerr
+        angefragt = {i: seerr.wann(e["am"], "de") for i, e in seerr.angefragt(user_id).items()}
+    except Exception as e:
+        log.warning("Seerr-Anfragen fuer den Chat nicht gelesen: %s", e)
+        angefragt = {}
+
+    def mit_anfrage(status: str, item_id: str, gesehen: bool) -> str:
+        if item_id in angefragt and not gesehen:
+            return f"{status}, angefragt {angefragt[item_id]}"
+        return status
 
     full, short = [], []
     for m in sorted(movies, key=lambda x: (x.name or "").lower()):
         w = ws.get(m.id)
-        status = _status_label({
+        status = mit_anfrage(_status_label({
             "played": bool(w and w.played), "favorite": bool(w and w.is_favorite),
-            "partial": bool(w and not w.played and w.playback_position_ticks > 0)})
+            "partial": bool(w and not w.played and w.playback_position_ticks > 0)}),
+            m.id, bool(w and w.played))
         genres = ", ".join([g for g in (m.genres or "").split(",") if g][:2])
         # Laufzeit gehoert dazu: ohne sie konnte das Modell "nenne mir einen
         # Film unter 90 Minuten" nicht beantworten und schlug 96-Minuten-Filme vor.
@@ -578,10 +776,10 @@ def _catalog_block(user_id: int) -> str:
         short.append(f"Film | {m.name} | {m.year or '?'} | {m.runtime_min or '?'} | {status}")
     for x in sorted(series, key=lambda x: (x.name or "").lower()):
         p = sp.get(x.id)
-        status = _status_label({
+        status = mit_anfrage(_status_label({
             "played": bool(p and p.state == "completed"),
             "partial": bool(p and p.state == "watching"),
-            "favorite": bool(p and p.is_favorite)})
+            "favorite": bool(p and p.is_favorite)}), x.id, bool(p and p.state == "completed"))
         genres = ", ".join([g for g in (x.genres or "").split(",") if g][:2])
         full.append(f"Serie | {x.name} | {x.year or '?'} | {x.runtime_min_avg or '?'} | "
                     f"{genres} | {status}")
@@ -592,22 +790,32 @@ def _catalog_block(user_id: int) -> str:
         rows = "\n".join(short)          # grosse Sammlung: nur Titel + Status
     if len(rows) / 2.7 > CATALOG_MAX_TOKENS:
         return ""                        # noch groesser: lieber keinen halben Katalog
+    if ton:
+        return _CATALOG_HEADER_TON.format(rows=rows)
     return _CATALOG_HEADER.format(rows=rows)
 
 
 @sichtbarkeit.mit_sicht
 def _build_system_prompt(user_id: int, message: str,
-                         sprache: Optional[str] = None) -> str:
+                         sprache: Optional[str] = None,
+                         mit: Optional[list[int]] = None) -> str:
     """Systemprompt fuer eine Frage. ``sprache``: Sprache der Antwort ("de"/"en");
     ohne Angabe die der laufenden Anfrage (texte.aktuell). Der Chat-Faden und
     der naechtliche Vorlauf haben keine Anfrage und muessen sie angeben.
 
     Alles im Prompt - Profil, Treffer, genannte Titel, Folgen, Katalog - ist
     auf die Titel beschraenkt, die das Jellyfin-Konto der Person sehen darf
-    (sichtbarkeit.py); geladen wird die Menge dafuer einmal (mit_sicht)."""
+    (sichtbarkeit.py); geladen wird die Menge dafuer einmal (mit_sicht).
+
+    ``mit``: Konto-IDs der Mitschauenden (Gemeinsam schauen). Dann baut
+    _gruppen_prompt den Prompt; ohne bleibt er Zeichen fuer Zeichen der
+    bisherige."""
     sprache = texte.normalisieren(sprache) or texte.aktuell()
+    if mit:
+        return _gruppen_prompt(user_id, message, sprache, mit)
     profile = build_profile(user_id)
-    candidates = _retrieve_context(message, user_id, sprache)
+    ton = _ton_gefragt(message)
+    candidates = _retrieve_context(message, user_id, sprache, ton=ton)
     # Woertlich genannte Titel stehen vorn und verdraengen ihre eigene
     # Fundstelle aus der Vektorsuche (siehe _titel_aus_frage).
     genannt = _titel_aus_frage(message, user_id)
@@ -619,6 +827,11 @@ def _build_system_prompt(user_id: int, message: str,
     schlecht = _schlecht_bewertete_titel(user_id)
     if schlecht:
         profil_text += "\nSchlecht bewertet: " + ", ".join(schlecht)
+    # Eigene Angaben aus dem Kennenlernen - nur die der fragenden Person,
+    # und nur, wenn es welche gibt (sonst bleibt der Prompt, wie er war).
+    kennen = _kennenlernen_zeile(user_id)
+    if kennen:
+        profil_text += "\n" + kennen
     episodes_block = ""
     if _is_episode_question(message):
         eps = _retrieve_episodes(message, sprache, user_id)
@@ -628,10 +841,146 @@ def _build_system_prompt(user_id: int, message: str,
         sprachzeile=_SPRACHZEILE.get(sprache) or _SPRACHZEILE["de"],
         profile=profil_text,
         recent=recent,
+        gruppe_block="",
         query=message,
+        spalten=_SPALTEN_EINZELN + (_NUR_TON if ton else ""),
         candidates=_format_candidates(candidates),
         episodes_block=episodes_block,
-        catalog_block=_catalog_block(user_id),
+        catalog_block=_catalog_block(user_id, ton=ton),
+    )
+    return prompt + texte.antwortsprache(sprache)
+
+
+# ---------------------------------------------------------------------------
+# Gemeinsam schauen
+# ---------------------------------------------------------------------------
+
+# So viele Titel aus der Bestenliste der Gruppe kommen in den Prompt, neben
+# den Treffern zur Frage.
+GRUPPE_BESTENLISTE = 10
+
+
+def _zeilen_fuer(ids: list[str], user_id: int) -> list[dict]:
+    """Belegzeilen (wie _film_zeile/_serie_zeile, mit Laufzeit) fuer ``ids``
+    in deren Reihenfolge — Status, Wertung und Passung der fragenden Person."""
+    if not ids:
+        return []
+    with get_session() as s:
+        movies = {m.id: m for m in s.exec(select(Movie).where(Movie.id.in_(ids))).all()}
+        series = {x.id: x for x in s.exec(select(Series).where(Series.id.in_(ids))).all()}
+        ws = {w.movie_id: w for w in s.exec(select(WatchState).where(
+            WatchState.user_id == user_id, WatchState.movie_id.in_(ids))).all()}
+        sp = {p.series_id: p for p in s.exec(select(SeriesProgress).where(
+            SeriesProgress.user_id == user_id, SeriesProgress.series_id.in_(ids))).all()}
+    try:
+        sims = profile_all_similarities(user_id)
+    except Exception as e:
+        log.warning("Passungswerte fuer den Chat nicht verfuegbar: %s", e)
+        sims = {}
+    out = []
+    for i in ids:
+        if i in movies:
+            z = _film_zeile(movies[i], ws.get(i), sims)
+            z["laufzeit"] = movies[i].runtime_min
+        elif i in series:
+            z = _serie_zeile(series[i], sp.get(i), sims)
+            z["laufzeit"] = series[i].runtime_min_avg
+        else:
+            continue
+        out.append(z)
+    return out
+
+
+def _format_gruppen_kandidaten(items: list[dict], gruppe) -> str:
+    """Trefferzeilen mit den Spalten aus _SPALTEN_GRUPPE."""
+    lines = []
+    for it in items:
+        genres = ", ".join(it.get("genres") or [])[:60]
+        plot = (it.get("overview") or "")[:180].replace("\n", " ")
+        passung = ", ".join(f"{'du' if p.ich else p.name} {'?' if w is None else f'{w} %'}"
+                            for p, w in gruppe.prozente(it["id"]))
+        wert = gruppe.wert(it["id"])
+        kennen = [p.name for p in gruppe.kennen(it["id"]) if not p.ich]
+        lines.append(
+            f"{it.get('kind', 'Film')} | {it['name']} | {it.get('year') or '?'} | "
+            f"{it.get('laufzeit') or '?'} | {genres} | {_status_label(it)} | "
+            f"{_wertung(it.get('community_rating'))} | {_wertung(it.get('user_rating'))} | "
+            f"{passung} | {f'{wert[0]} %' if wert else '?'} | "
+            f"{', '.join(kennen) or 'niemand'} | {it.get('sprachen') or '?'} | {plot}"
+        )
+    return "\n".join(lines)
+
+
+def _gruppen_prompt(user_id: int, message: str, sprache: str, mit: list[int]) -> str:
+    """Systemprompt fuer eine Frage, die mehrere Personen betrifft.
+
+    Gleicher Aufbau wie der Einzelprompt; dazu der Gruppenblock, die
+    Bestenliste der Gruppe (gemeinsam.vorschlaege) und Trefferzeilen mit
+    Passung je Person. Treffer, genannte Titel, Folgen und Katalog sind auf
+    das beschraenkt, was ALLE sehen duerfen. Eigenes Profil, eigener Verlauf
+    und eigene Verrisse wie im Einzelchat; von den anderen nur die grobe
+    Geschmacksrichtung (gemeinsam.geschmack_text)."""
+    g = gemeinsam.gruppe_laden(user_id, mit)
+    profile = g.ich.profil
+
+    genannt = [c["id"] for c in _titel_aus_frage(message, user_id)
+               if (g.film_sichtbar(c["id"]) if c.get("kind") == "Film" else g.serie_sichtbar(c["id"]))]
+    ton = _ton_gefragt(message)
+    faktor = TON_FENSTER if ton else 1
+    beste = [it["movie_id"] for it in gemeinsam.vorschlaege(
+        user_id, gruppe=g, media_type=None, k=GRUPPE_BESTENLISTE * faktor,
+        sprache=sprache)["results"]]
+    raw = search_by_text(normalize_user_query(message, sprache), k=_rag_top_k() * faktor,
+                         exclude_ids=g.verborgen())
+    treffer = [r["movie_id"] for r in raw or []]
+    if ton:
+        beste = _mit_ton(beste, ton)
+        treffer = _mit_ton(treffer, ton)
+    beste = beste[:GRUPPE_BESTENLISTE]
+    treffer = treffer[:_rag_top_k()]
+
+    gezeigt: set[str] = set()
+
+    def abschnitt(ids: list[str]) -> list[dict]:
+        neu = [i for i in ids if i not in gezeigt]
+        gezeigt.update(neu)
+        return _zeilen_fuer(neu, user_id)
+
+    teile = []
+    for titel, zeilen in (("Ausdrücklich genannte Titel:", abschnitt(genannt)),
+                          ("Passt euch allen am besten:", abschnitt(beste)),
+                          ("Weitere Treffer zur Frage:", abschnitt(treffer))):
+        if zeilen:
+            teile.append(titel + "\n" + _format_gruppen_kandidaten(zeilen, g))
+    candidates = "\n\n".join(teile) or "(keine Treffer)"
+
+    recent = ", ".join(profile.get("recent_movies") or []) or "(noch nichts gesehen)"
+    profil_text = profile_summary_text(profile)
+    schlecht = _schlecht_bewertete_titel(user_id)
+    if schlecht:
+        profil_text += "\nSchlecht bewertet: " + ", ".join(schlecht)
+    # Die Angaben aus dem Kennenlernen bleiben hier bewusst draussen: die
+    # Antwort sehen alle, die mitschauen, und die Lieblingstitel darin sind
+    # nur nach der eigenen Sicht gefiltert, nicht nach der der Gruppe.
+    episodes_block = ""
+    if _is_episode_question(message):
+        eps = _retrieve_episodes(message, sprache, user_id, gruppe=g)
+        if eps:
+            episodes_block = _EPISODES_HEADER.format(episodes=_format_episodes(eps))
+    gruppe_block = _GRUPPE_BLOCK.format(
+        namen=", ".join(p.name for p in g.andere),
+        geschmack="\n".join(f"- {p.name}: {gemeinsam.geschmack_text(p)}" for p in g.andere),
+    )
+    prompt = SYSTEM_TEMPLATE.format(
+        sprachzeile=_SPRACHZEILE.get(sprache) or _SPRACHZEILE["de"],
+        profile=profil_text,
+        recent=recent,
+        gruppe_block=gruppe_block,
+        query=message,
+        spalten=_SPALTEN_GRUPPE + (_NUR_TON if ton else ""),
+        candidates=candidates,
+        episodes_block=episodes_block,
+        catalog_block=_catalog_block(user_id, gruppe=g, ton=ton),
     )
     return prompt + texte.antwortsprache(sprache)
 
@@ -657,9 +1006,12 @@ def _insert_turn(user_id: int, user_text: str) -> int:
 
 
 def _append_chunk(row_id: int, chunk: str) -> None:
+    # Nur in eine Zeile, die noch auf diese Antwort wartet. Ist sie weg
+    # (Titel entzogen, Konto entfernt), geht der Rest ins Leere - ihre ID
+    # wird nie neu vergeben (Migration 11).
     with get_session() as s:
         row = s.get(ChatMessage, row_id)
-        if not row:
+        if not row or row.status != "streaming":
             return
         row.content = (row.content or "") + chunk
         s.add(row)
@@ -670,7 +1022,7 @@ def _finalize(row_id: int, status: str, error: Optional[str] = None,
               sprache: Optional[str] = None) -> None:
     with get_session() as s:
         row = s.get(ChatMessage, row_id)
-        if not row:
+        if not row or row.status != "streaming":
             return
         row.status = status
         if error:
@@ -708,11 +1060,13 @@ def _recent_history_for_prompt(user_id: int, exclude_row_id: int,
 
 def _run_llm(row_id: int, user_id: int, message: str,
              preroll_history: Optional[list[dict]] = None,
-             sprache: Optional[str] = None) -> None:
+             sprache: Optional[str] = None,
+             mit: Optional[list[int]] = None) -> None:
     """Worker — runs the full LLM stream and writes into the assistant row.
 
     ``sprache`` ("de"/"en"): Sprache der Meldungen und der Antwort. Der Faden
     erbt die Sprache der Anfrage nicht (texte.py), start_turn gibt sie mit.
+    ``mit``: Mitschauende (Gemeinsam schauen), siehe _build_system_prompt.
 
     Hardening:
       1. Pre-flight: kein Modell eingerichtet oder keins erreichbar —
@@ -740,9 +1094,20 @@ def _run_llm(row_id: int, user_id: int, message: str,
         _append_chunk(row_id, _t("llm_down", sprache))
         _finalize(row_id, "error", sprache=sprache)
         return
+    # Ohne jeden Abgleich mit Jellyfin ist fuer die Person alles verborgen
+    # (sichtbarkeit.py), der Prompt enthielte keinen einzigen Titel. Fehlt nur
+    # der Abgleich eines Typs (etwa Serien), laeuft der Chat mit dem anderen;
+    # der fehlende ist im Prompt ohnehin leer. Gefragt wird nur nach der
+    # fragenden Person: ob es bei Mitschauenden aussteht, geht sie nichts an
+    # (dann bleibt die Schnittmenge eben leer).
+    if sichtbarkeit.nichts_abgeglichen(user_id):
+        log.info("Chat row %s: Abgleich mit Jellyfin steht fuer user=%s aus", row_id, user_id)
+        _append_chunk(row_id, _t("abgleich_ausstehend", sprache))
+        _finalize(row_id, "error", sprache=sprache)
+        return
 
     try:
-        system = _build_system_prompt(user_id, message, sprache)
+        system = _build_system_prompt(user_id, message, sprache, mit=mit)
         history = preroll_history if preroll_history is not None \
                   else _recent_history_for_prompt(user_id, row_id)
         if not history or history[-1].get("content") != message:
@@ -756,7 +1121,7 @@ def _run_llm(row_id: int, user_id: int, message: str,
         # 0.7 beantwortete das Modell dieselbe Frage zweimal hintereinander
         # einmal mit Ja und einmal mit Nein.
         stream = llm_client.stream(messages, temperature=0.35, read_timeout=480.0,
-                                   aufgabe="chat")
+                                   aufgabe="chat_gruppe" if mit else "chat")
 
         start = time.monotonic()
         deadline = start + TURN_DEADLINE_S
@@ -771,7 +1136,7 @@ def _run_llm(row_id: int, user_id: int, message: str,
                 log.warning("Chat row %s: hit turn deadline (%ds)",
                             row_id, TURN_DEADLINE_S)
                 if buf:
-                    _append_chunk(row_id, buf)
+                    _append_chunk(row_id, interne_begriffe_saeubern(buf))
                 _append_chunk(row_id, "\n\n" + _t("llm_timeout", sprache))
                 _finalize(row_id, "error", sprache=sprache)
                 return
@@ -780,7 +1145,7 @@ def _run_llm(row_id: int, user_id: int, message: str,
                 log.warning("Chat row %s: inter-chunk timeout (%ds)",
                             row_id, INTER_CHUNK_TIMEOUT_S)
                 if buf:
-                    _append_chunk(row_id, buf)
+                    _append_chunk(row_id, interne_begriffe_saeubern(buf))
                 _append_chunk(row_id, "\n\n" + _t("llm_timeout", sprache))
                 _finalize(row_id, "error", sprache=sprache)
                 return
@@ -797,11 +1162,13 @@ def _run_llm(row_id: int, user_id: int, message: str,
                 last_chunk_at = now
                 buf += chunk
                 if len(buf) >= 24 or "\n" in buf:
-                    _append_chunk(row_id, buf)
-                    buf = ""
+                    # Satzweise, gesaeubert (siehe _INTERNE_BEGRIFFE).
+                    fertig, buf = _fertige_saetze(buf)
+                    if fertig:
+                        _append_chunk(row_id, interne_begriffe_saeubern(fertig))
 
         if buf:
-            _append_chunk(row_id, buf)
+            _append_chunk(row_id, interne_begriffe_saeubern(buf))
         if not any_chunk:
             _append_chunk(row_id, _t("llm_timeout", sprache))
             _finalize(row_id, "error", sprache=sprache)
@@ -820,29 +1187,37 @@ def _run_llm(row_id: int, user_id: int, message: str,
         # Zwischen Pre-flight und Aufruf umgestellt — selten, aber moeglich.
         _append_chunk(row_id, _t("kein_modell", sprache))
         _finalize(row_id, "error", sprache=sprache)
+    except gemeinsam.GruppeFehler as e:
+        # Zwischen Pruefung (main.py) und Faden hat jemand "Gemeinsam schauen"
+        # abgeschaltet: die Meldung dazu statt eines Fehlercodes.
+        _append_chunk(row_id, "⚠ " + e.text(sprache))
+        _finalize(row_id, "error", sprache=sprache)
     except Exception as e:
         log.warning("LLM worker failed for row %s: %s", row_id, e)
         _finalize(row_id, "error", error=str(e), sprache=sprache)
 
 
-def _faden(row_id: int, user_id: int, message: str, sprache: str) -> None:
+def _faden(row_id: int, user_id: int, message: str, sprache: str,
+           mit: Optional[list[int]] = None) -> None:
     """Einstieg des Chat-Fadens. threading.Thread erbt die ContextVar mit der
     Sprache der Anfrage NICHT; hier wird sie fuer diesen Faden gesetzt, damit
     auch Texte tief darunter (Fehlermeldungen aus llm_client, Stoppwoerter der
     Suche) in der Sprache des Nutzers kommen."""
     texte.setzen(sprache)
-    _run_llm(row_id, user_id, message, sprache=sprache)
+    _run_llm(row_id, user_id, message, sprache=sprache, mit=mit)
 
 
-def start_turn(user_id: int, message: str, sprache: Optional[str] = None) -> int:
+def start_turn(user_id: int, message: str, sprache: Optional[str] = None,
+               mit: Optional[list[int]] = None) -> int:
     """Create the DB rows + kick off the worker. Returns the assistant row id.
 
     Die Sprache wird HIER geholt (der Aufruf kommt aus der Anfrage, ``texte.aktuell()``
-    kennt dort die Sprache des Nutzers) und dem Faden uebergeben."""
+    kennt dort die Sprache des Nutzers) und dem Faden uebergeben. ``mit``:
+    Mitschauende, vom Aufrufer schon geprueft (gemeinsam.pruefen)."""
     sprache = texte.normalisieren(sprache) or texte.aktuell()
     row_id = _insert_turn(user_id, message)
     t = threading.Thread(
-        target=_faden, args=(row_id, user_id, message, sprache), daemon=True,
+        target=_faden, args=(row_id, user_id, message, sprache, list(mit or [])), daemon=True,
     )
     t.start()
     return row_id
@@ -908,6 +1283,204 @@ def chat_context(user_id: int, message: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Vorberechnete Antworten der Vorschlagsknoepfe (Vorlauf, cron.py)
+# ---------------------------------------------------------------------------
+
+# So alt darf eine vorberechnete Antwort hoechstens sein. Bis 1.2.0 waren es
+# 48 Stunden. Genau 24 waeren der Takt des taeglichen Laufs: die Antworten
+# liefen dann Minuten vor ihrer Erneuerung ab. Veraltet werden sie ohnehin
+# vorher verworfen, sobald sich der Verlauf aendert (vorlauf_verwerfen).
+VORLAUF_FRISCH_STUNDEN = 30
+
+# Wann die Antworten einer Person (Schluessel user_id) bzw. aller (None)
+# zuletzt verworfen wurden. Eine Antwort, deren Berechnung VOR diesem
+# Zeitpunkt begann, gilt nicht mehr: der Vorlauf rechnet mit langsamem Modell
+# minutenlang, und eine Bewertung mittendrin loeschte sonst nur die alten
+# Zeilen - die gerade entstehende kaeme danach "frisch" dazu. Ein Prozess,
+# ein Speicher (wie bei den Passungswerten in embeddings.py).
+_verworfen_um: dict[Optional[int], datetime] = {}
+_verworfen_sperre = threading.Lock()
+
+
+def vorlauf_verworfen_seit(user_id: int, zeitpunkt: datetime) -> bool:
+    """Wurden die Antworten dieser Person ab ``zeitpunkt`` verworfen? Gleich
+    zaehlt mit: unter Windows springt die Uhr nur alle rund 15 ms, Beginn der
+    Berechnung und Verwerfen koennen also denselben Zeitstempel tragen - im
+    Zweifel lieber neu rechnen als einen alten Stand ausliefern."""
+    with _verworfen_sperre:
+        stand = [t for t in (_verworfen_um.get(user_id), _verworfen_um.get(None)) if t]
+    return any(t >= zeitpunkt for t in stand)
+
+
+def vorlauf_frisch(row: ChatPreload) -> bool:
+    return (row.created_at >= datetime.utcnow() - timedelta(hours=VORLAUF_FRISCH_STUNDEN)
+            and not vorlauf_verworfen_seit(row.user_id, row.created_at))
+
+
+def vorlauf_verwerfen(user_id: Optional[int] = None) -> int:
+    """Vorberechnete Antworten loeschen — einer Person oder (ohne Angabe) aller.
+
+    Fuer eine Person, sobald sich ihr Verlauf aendert (neu gesehen, bewertet,
+    Favorit, ausgeblendet): die Antworten kennen den neuen Stand nicht und
+    koennten genau den Film empfehlen, der gestern Abend lief. Die Knoepfe
+    fragen dann live, bis der naechste Vorlauf nachzieht. Fuer alle, wenn der
+    Vorlauf abgeschaltet ist oder nicht noetig war (cron.vorlauf_noetig)."""
+    from sqlmodel import delete
+    # Zuerst der Zeitpunkt: scheitert das Loeschen, gelten die Zeilen ueber
+    # vorlauf_frisch trotzdem nicht mehr. Und nie werfen - der Aufrufer ist
+    # ein Sync oder eine Bewertung, und die ist dann schon gespeichert.
+    with _verworfen_sperre:
+        _verworfen_um[user_id] = datetime.utcnow()
+    try:
+        with get_session() as s:
+            abfrage = delete(ChatPreload)
+            if user_id is not None:
+                abfrage = abfrage.where(ChatPreload.user_id == user_id)
+            n = s.exec(abfrage).rowcount or 0
+            s.commit()
+    except Exception as e:
+        log.warning("Vorberechnete Chat-Antworten nicht geloescht (user=%s): %s", user_id, e)
+        return 0
+    if n:
+        log.info("Vorberechnete Chat-Antworten verworfen: %d (user=%s)", n,
+                 "alle" if user_id is None else user_id)
+    return n
+
+
+def vorlauf_uebernehmen(user_id: int, key: str, prompt: str) -> Optional[dict]:
+    """Eine vorberechnete Antwort benutzen: Frage und Antwort kommen als
+    fertige Zeilen in den Chat-Verlauf. Vorher standen sie nur im Browser —
+    eine Rueckfrage ("und der zweite?") lief deshalb ohne Zusammenhang, und
+    nach dem Neuladen war die Antwort weg.
+
+    ``None``, wenn es keine frische Antwort zu genau dieser Frage gibt (andere
+    Sprache, schon verworfen); der Aufrufer fragt dann live. Ebenso, solange
+    ein Abgleich mit Jellyfin aussteht: eine Antwort von davor (bis 1.2.0
+    galt ohne Abgleich kein Filter) koennte gesperrte Titel nennen."""
+    if sichtbarkeit.ausstehend(user_id):
+        return None
+    with get_session() as s:
+        row = s.get(ChatPreload, (user_id, key))
+        if (row is None or not row.answer or not vorlauf_frisch(row)
+                or (row.prompt or "").strip() != (prompt or "").strip()):
+            return None
+        frage, antwort = row.prompt, row.answer
+        jetzt = datetime.utcnow()
+        zeile_frage = ChatMessage(user_id=user_id, role="user", content=frage,
+                                  status="complete", created_at=jetzt)
+        zeile_antwort = ChatMessage(user_id=user_id, role="assistant", content=antwort,
+                                    status="complete", created_at=jetzt + timedelta(microseconds=1))
+        s.add(zeile_frage)
+        s.add(zeile_antwort)
+        # Die Antwort kennt die Sichtbarkeit von ihrem Berechnungsbeginn
+        # (created_at). Wurde seither entzogen - auch gerade eben, waehrend
+        # dieser Aufruf las -, kommt sie nicht in den Verlauf; der Aufrufer
+        # fragt dann live.
+        if not sichtbarkeit.festschreiben(s, f"u:{user_id}:", row.created_at):
+            return None
+        s.refresh(zeile_frage)
+        s.refresh(zeile_antwort)
+        return {"frage_id": zeile_frage.id, "antwort_id": zeile_antwort.id,
+                "prompt": frage, "answer": antwort}
+
+
+# ---------------------------------------------------------------------------
+# Titel in Antworten verlinken
+# ---------------------------------------------------------------------------
+
+# Titel in einer Antwort fuehren auf ihre Detailseite (Testbericht 14.10.,
+# Test 6). Verlinkt wird nur, was in Anfuehrungszeichen oder fett steht - so
+# schreibt das Modell Titel laut Prompt; ein loses "Up" mitten im Satz bleibt
+# Text. Die Oberflaeche zerlegt jede Zeile genauso (frontend/src/lib/kitext.js:
+# erst fett, dann Anfuehrungszeichen im uebrigen Text) und schlaegt dort den
+# Schluessel nach. Beide Seiten muessen gleich bleiben.
+_LINK_FETT = re.compile(r"\*\*([^*\n]+?)\*\*")
+_LINK_ZITAT = re.compile(r'„([^“”"\n]{1,150})[“”"]|“([^”\n]{1,150})”|"([^"\n]{1,150})"'
+                         r'|»([^«\n]{1,150})«|«([^»\n]{1,150})»')
+_LINK_JAHR_DANACH = re.compile(r"\s*\((\d{4})\)")
+_LINK_JAHR_INNEN = re.compile(r"^(.*?)\s*\((\d{4})\)$")
+_LINK_RAHMEN = re.compile(r'^[„“"»«](.*)[“”"«»]$')
+
+
+def _link_schluessel(innen: str, danach: str) -> tuple[str, str, Optional[int]]:
+    """(Schluessel, Name, Jahr) einer Fundstelle. Fett mit Anfuehrungszeichen
+    darin zaehlt wie ohne; ein Jahr in Klammern - innen oder direkt dahinter -
+    gehoert zum Schluessel und trennt "Dune" (1984) von "Dune" (2021)."""
+    name = innen.strip()
+    m = _LINK_RAHMEN.match(name)
+    if m:
+        name = m.group(1).strip()
+    jahr = None
+    m = _LINK_JAHR_INNEN.match(name)
+    if m:
+        name, jahr = m.group(1).strip(), m.group(2)
+    else:
+        m = _LINK_JAHR_DANACH.match(danach)
+        if m:
+            jahr = m.group(1)
+    return (f"{name}|{jahr}" if jahr else name), name, (int(jahr) if jahr else None)
+
+
+def _link_stellen(text: str) -> list[tuple[str, str, Optional[int]]]:
+    """Alle Fundstellen (Schluessel, Name, Jahr) einer Antwort, Zeile fuer Zeile."""
+    out = []
+    for zeile in (text or "").split("\n"):
+        pos = 0
+        uebrig = []                   # Text zwischen den fetten Stellen
+        for m in _LINK_FETT.finditer(zeile):
+            uebrig.append(zeile[pos:m.start()])
+            out.append(_link_schluessel(m.group(1), zeile[m.end():]))
+            pos = m.end()
+        uebrig.append(zeile[pos:])
+        for stueck in uebrig:
+            for m in _LINK_ZITAT.finditer(stueck):
+                innen = next(g for g in m.groups() if g is not None)
+                out.append(_link_schluessel(innen, stueck[m.end():]))
+    return out
+
+
+def titel_links(user_id: int, texte: list[str]) -> list[dict[str, str]]:
+    """Je Text: {Schluessel: Pfad der Detailseite} fuer die Titel in
+    Anfuehrungszeichen oder fett, die es in der Bibliothek gibt und die diese
+    Person sehen darf. Ein Titel ohne eindeutigen Treffer (zwei Filme "Dune",
+    kein Jahr dabei) bleibt Text. Wirft nie - ohne Links ist die Antwort
+    trotzdem vollstaendig."""
+    leer = [{} for _ in texte]
+    stellen = [_link_stellen(t) for t in texte]
+    if not any(stellen):
+        return leer
+    try:
+        sicht = sichtbarkeit.laden(user_id)
+        index: dict[str, list[tuple[str, str, Optional[int]]]] = {}
+        with get_session() as s:
+            for mid, name, jahr in s.exec(select(Movie.id, Movie.name, Movie.year)).all():
+                if sicht.film(mid):
+                    index.setdefault(_vergleichbar(name), []).append(("movie", mid, jahr))
+            for sid, name, jahr in s.exec(select(Series.id, Series.name, Series.year)).all():
+                if sicht.serie(sid):
+                    index.setdefault(_vergleichbar(name), []).append(("series", sid, jahr))
+    except Exception as e:
+        log.warning("Titel-Links nicht berechnet: %s", e)
+        return leer
+    out = []
+    for liste in stellen:
+        links: dict[str, str] = {}
+        for schluessel, name, jahr in liste:
+            if schluessel in links:
+                continue
+            treffer = index.get(_vergleichbar(name)) or []
+            if jahr is not None and len(treffer) > 1:
+                # Modelle verschaetzen sich beim Jahr gern um eins: ein
+                # einzelner Treffer zaehlt auch ohne passendes Jahr.
+                treffer = [x for x in treffer if x[2] == jahr]
+            if len(treffer) == 1:
+                art, ident, _j = treffer[0]
+                links[schluessel] = f"/{art}/{ident}"
+        out.append(links)
+    return out
+
+
 def get_history(user_id: int, hours: int = HISTORY_HOURS) -> list[dict]:
     cutoff = datetime.utcnow() - timedelta(hours=hours)
     with get_session() as s:
@@ -916,6 +1489,8 @@ def get_history(user_id: int, hours: int = HISTORY_HOURS) -> list[dict]:
         ).all()
     rows = [r for r in rows if r.created_at >= cutoff]
     rows.sort(key=lambda r: r.created_at)
+    fertig = [r for r in rows if r.role == "assistant" and r.status == "complete"]
+    links = dict(zip((r.id for r in fertig), titel_links(user_id, [r.content or "" for r in fertig])))
     return [
         {
             "id": r.id,
@@ -923,6 +1498,7 @@ def get_history(user_id: int, hours: int = HISTORY_HOURS) -> list[dict]:
             "content": r.content,
             "status": r.status,
             "created_at": r.created_at.isoformat(),
+            "links": links.get(r.id, {}),
         }
         for r in rows
     ]

@@ -65,6 +65,16 @@ MAIN_PICK_WINDOW = 5
 # derselben Reihe duerfen hoechstens direkt hintereinander stehen. Die
 # Rangfolge nach Passung bleibt sonst unangetastet.
 MOOD_MAX_REIHE_AM_STUECK = 2
+# Liegt kein Treffer ueber der Schwelle, zeigt die Stimmungssuche die
+# naechsten aus so vielen (ungefaehr, ohne Prozentzahl) - wie
+# gemeinsam.STIMMUNG_RUECKFALL.
+MOOD_RUECKFALL = 30
+# "Kennst du schon" unter der Stimmungssuche: gesehene Titel ab dieser
+# Relevanz (Mitte der Stufe "Trifft gut"), hoechstens so viele. Gemessen am
+# 08.12.2026 fuer `test`: Bankraub -> Ocean's Eleven/Twelve/13 (86-100),
+# Buero-Serie -> Brooklyn Nine-Nine (57).
+MOOD_BEKANNT_AB = 50
+MOOD_BEKANNT_MAX = 3
 
 # ---------------------------------------------------------------------------
 # Genre in der Anfrage
@@ -94,36 +104,529 @@ MOOD_MAX_REIHE_AM_STUECK = 2
 #
 # Jellyfin liefert die Genre-Namen in der Sprache seiner Metadaten; daher je
 # Eintrag die deutschen UND englischen Namen.
+#
+# "lustig", "witzig", "Humor", "funny" zaehlen seit 23.10.2026 als Komoedie
+# (Testbericht: "etwas Lustiges" lieferte bei Gemeinsam schauen nichts).
+# Nachgemessen an zwei Konten mit echten Daten: "etwas Lustiges" 0-1 -> 12
+# Treffer, alle Komoedien; "etwas mit Humor" 0 -> 12; "schwarzer Humor" 1-2 ->
+# 5-12; "lustig" 10 -> 12 von 12 Komoedien (Jumper, Fight Club fallen heraus).
+# Unveraendert: "nicht lustig, eher ernst", Thriller, romantische Komoedie,
+# Unsinnsanfragen. Nicht als Komoedie: "nichts Lustiges", "nothing funny",
+# "alles andere als lustig", "humorlos", "Funny Games", "Witzigmann".
 _GENRE_WOERTER: list[tuple[str, frozenset[str]]] = [
     (r"science[- ]?fiction|sci[- ]?fi", frozenset({"science fiction", "science-fiction", "sci-fi"})),
     (r"doku|dokumentar|dokumentation|documentar", frozenset({"dokumentarfilm", "dokumentation", "documentary"})),
     # "Krieger" ist kein Kriegsfilm, "eine Geschichte ueber ..." keine Historie.
     (r"krieg(?:e|s\w*)?\b|weltkrieg\w*|war\b|kriegsfilm\w*", frozenset({"kriegsfilm", "krieg", "war", "war & politics"})),
     (r"histori\w*|geschichtsfilm\w*|history\b|historical", frozenset({"historie", "history"})),
-    (r"horror\w*|grusel\w*", frozenset({"horror"})),
-    (r"kom(?:ö|oe)die\w*|comedy|comedies", frozenset({"komödie", "comedy"})),
+    (r"horror\w*|grusel\w*|grusl\w*", frozenset({"horror"})),
+    (r"kom(?:ö|oe)die\w*|comedy|comedies|lustig(?:er|st)?(?:e[mnrs]?)?\b|witzig(?:er|st)?(?:e[mnrs]?)?\b"
+     r"|humor(?!los|less|frei|befreit)\w*|humour(?!less)\w*|zum lachen|(?:funny|funnier|funniest)\b(?!\s+games)|hilarious(?:ly)?\b",
+     frozenset({"komödie", "comedy"})),
     (r"liebesfilm\w*|romanti\w*|romanze\w*|romance|romcom", frozenset({"liebesfilm", "romance", "romantik"})),
     (r"thriller\w*", frozenset({"thriller"})),
     (r"krimi\w*|kriminalfilm\w*|crime\b", frozenset({"krimi", "crime"})),
-    (r"animation\w*|animiert\w*|zeichentrick\w*|trickfilm\w*|anime\b|cartoon\w*", frozenset({"animation", "zeichentrick"})),
+    (r"animation\w*|animated\b|animiert\w*|zeichentrick\w*|trickfilm\w*|anime\b|cartoon\w*", frozenset({"animation", "zeichentrick"})),
     (r"familienfilm\w*|kinderfilm\w*|familie\b|family\b", frozenset({"familie", "family"})),
     (r"fantasy", frozenset({"fantasy"})),
     (r"action\w*", frozenset({"action"})),
     (r"abenteuer\w*|adventure\w*", frozenset({"abenteuer", "adventure"})),
-    (r"drama\b|dramen\b", frozenset({"drama"})),
+    (r"drama\b|dramas\b|dramen\b", frozenset({"drama"})),
     (r"western\w*", frozenset({"western"})),
     (r"musikfilm\w*|musical\w*|musik\b|music\b", frozenset({"musik", "music", "musical"})),
     (r"mystery", frozenset({"mystery"})),
 ]
 _GENRE_MUSTER = [(re.compile(r"(?<![\wäöüß])(?:" + m + ")"), namen) for m, namen in _GENRE_WOERTER]
-# "kein Horror", "Komoedie ohne Krieg": das Wort davor entscheidet.
-_VERNEINUNG = frozenset({"kein", "keine", "keinen", "keiner", "keinem", "ohne", "nicht",
-                         "no", "not", "without"})
+_DOKU_GENRES = frozenset({"dokumentarfilm", "dokumentation", "documentary"})
+# Ein Genre-Wort, das ein zweites enthaelt: "Horrorkomoedie", "Actionthriller".
+_GENRE_INNEN = [re.compile(m) for m, _namen in _GENRE_WOERTER]
+
+# --- Verneinte Genres -------------------------------------------------------
+# Der Ausschluss ist ein harter Filter (das Einbettungsmodell versteht kein
+# "nicht"). Deshalb hat jedes Genre-Wort einer Anfrage eine von drei Stufen:
+#   * "nein" - klares Nein, das Genre faellt heraus: "kein Horror", "nichts
+#              Lustiges", "keine Lust auf Horror", "Komoedie ohne Krieg",
+#              "Horror mag ich nicht", "alles ausser Horror", "Komoedie statt
+#              Horror", "lieber Komoedie als Horror", "weder Horror noch Krieg".
+#   * "halb" - unklar; weder hervorheben noch ausschliessen (so wie vor dem
+#              Ausschluss): "nicht so gern Horror", "Habt ihr keine Komoedie?",
+#              "keine romantische Komoedie" (nur die Mischung ist gemeint),
+#              "kein Horror und Komoedie", "Kein Horror, Krieg oder Thriller",
+#              "weniger Horror".
+#   * "ja"   - gewuenscht: "nichts als Horror", "nicht nur lustig", "warum
+#              nicht eine Komoedie", "kein Film ohne Humor", "keine Ahnung, was
+#              Lustiges" und alles hinter Komma, Punkt, "aber", "sondern",
+#              "nur", "bitte" ("Kein Horror, Komoedie").
+# Pruefung 26.-28.10.2026 mit gut 1100 Formulierungen (DE/EN): vorher wirkte
+# ein "kein" ueber das Komma hinweg - "Kein Horror, Komoedie" warf alle
+# Komoedien hinaus - und "nichts als Horror" schloss Horror aus.
+# "nie"/"never" fehlen absichtlich: "never-ending fantasy" ist kein Nein.
+_VERNEINUNG = frozenset({
+    "kein", "keine", "keinen", "keiner", "keinem", "keins", "keines", "ka", "koa", "kien", "ohne", "nicht",
+    "nichts", "nix", "null", "keinesfalls", "niemals", "weder", "statt", "anstatt", "anstelle",
+    "außer", "ausser", "hasse", "hasst", "hassen",
+    "no", "not", "without", "nothing", "neither", "non", "except", "excluding", "minus",
+    "hate", "hates", "skip", "avoid",
+})
+_SCHWACH = frozenset({"weniger", "less", "fewer"})                         # nur "halb"
+_KEIN = frozenset({"kein", "keine", "keinen", "keiner", "keinem", "keins", "keines", "ka", "koa", "no"})
+_NICHTS = frozenset({"nichts", "nix", "nothing"})
+_OHNE = frozenset({"ohne", "without"})
+_AUSSER = frozenset({"außer", "ausser", "except", "excluding"})
+# Diese Verneinungen schliessen auch ein mit "und" angehaengtes Genre aus
+# ("ohne Horror und Krieg"); bei "kein Horror und Komoedie" bleibt es unklar.
+_UND_HART = _OHNE | _AUSSER | frozenset({"weder", "neither", "statt", "anstatt", "anstelle"})
+# Mehrwortige Verneinung davor (hoechstens zwei Woerter dazwischen).
+_VERNEINUNG_PHRASE = re.compile(
+    r"(?:alles andere als|anything but|everything but|anything except|everything except|rather than"
+    r"|instead of|other than|anstelle von)\s+(?:[\wäöüß]+\s+){0,2}$")
 _WORT = re.compile(r"[\wäöüß]+")
+# "don't", "isn't", "dont" -> "do not", "is not"
+_NT = re.compile(r"n['’´`]t(?![\wäöüß])")
+_NT_OHNE = re.compile(r"(?<![\wäöüß])(do|does|did|is|are|was|were|could|would|should|have|has|had|ca|wo)nt"
+                      r"(?![\wäöüß])")
+# Grenzen, ueber die eine Verneinung nicht wirkt.
+_KONTRAST = frozenset({"aber", "sondern", "sonder", "eher", "lieber", "stattdessen", "dafür", "dafuer",
+                       "jedoch", "but", "rather", "instead"})
+_GRENZE = re.compile(
+    r"[,.;:!?()\[\]–—…\n]|\s-\s|(?<![\wäöüß])(?:" + "|".join(sorted(_KONTRAST, key=len, reverse=True))
+    + r"|also|deshalb|daher|darum|nur|bloß|bloss|lediglich|only|just|bitte|please)(?![\wäöüß])")
+_SATZZEICHEN = re.compile(r"[,.;:!?()\[\]–—…\n]|\s-\s")
+_SATZENDE = re.compile(r"[.!?;\n]")
+# Woerter, die zwischen Verneinung und Genre stehen duerfen, ohne das klare
+# Nein aufzuweichen ("keine Lust auf Horror", "I don't want to watch horror").
+_FUELL = frozenset({
+    "ein", "eine", "einen", "einem", "einer", "eines", "nen", "ne", "etwas", "was", "irgendwas",
+    "irgendein", "irgendeine", "irgendeinen", "irgendeinem", "der", "die", "das", "den", "dem", "des",
+    "dieser", "diese", "diesen", "dieses", "solche", "solchen", "so", "son", "sone", "mehr", "weitere",
+    "weiteren", "schon", "wieder", "nochmal", "nochmals", "noch", "mal", "heute", "abend", "film",
+    "filme", "filmen", "serie", "serien", "folge", "folgen", "mit", "über", "ueber", "auf", "für",
+    "fuer", "in", "um", "von", "vor", "nach", "lust", "bock", "stimmung", "laune", "sehen", "schauen",
+    "gucken", "anschauen", "ansehen", "zeigen", "zeig", "empfehlen", "will", "wollen", "möchte",
+    "möchten", "moechte", "mag", "mögen", "moegen", "brauche", "brauchen", "dürfen", "darf", "fall",
+    "es", "dass", "wenn", "wo", "worin", "worum", "wovon", "womit", "mir", "uns", "mich", "fan",
+    "großer", "grosser", "sein", "kinder", "haben",
+    "a", "an", "any", "the", "some", "something", "anything", "another", "more", "again", "today",
+    "tonight", "movie", "movies", "films", "flick", "flicks", "show", "shows", "series", "episode",
+    "episodes", "with", "about", "for", "in", "into", "of", "to", "be", "mood", "want", "wanna", "like",
+    "need", "see", "watch", "watching", "seeing", "feel", "suggest", "recommend", "me", "us",
+    "allowed", "fan", "big", "huge", "kids", "that", "it", "is", "are", "do", "does", "did", "those",
+    "these", "have", "has", "stand",
+})
+# Fuellwoerter, nach denen ein Komma die Verneinung NICHT beendet: "keine
+# Lust, Horror zu schauen", "nichts, was gruselig ist", "keinen Film, in dem ..."
+_OBJEKT_FUELL = frozenset({
+    "lust", "bock", "fan", "film", "filme", "serie", "serien", "movie", "movies", "show", "shows",
+    "etwas", "was", "irgendwas", "something", "anything", "ein", "eine", "einen", "a", "an", "any",
+    "the", "so", "son", "sone", "mehr", "more", "nochmal", "wieder", "again", "auf", "mit", "with",
+    "von", "of",
+})
+# Woerter mit Genre-Bezug, die "mit" ein zweites Genre verbinden ("keine
+# Komoedie mit Romantik" meint nur die Mischung).
+_MIT = frozenset({"mit", "with", "über", "ueber", "about", "von", "of"})
+_KONJ = frozenset({"oder", "or", "und", "and", "sowie", "bzw", "beziehungsweise", "noch", "nor"})
+_UND_KONJ = frozenset({"und", "and", "sowie"})
+_NUR = frozenset({"nur", "bloß", "bloss", "only", "just", "merely"})       # "nicht nur", "not just"
+_ALS = frozenset({"als", "außer", "ausser", "except", "than"})            # "nichts (anderes) als Horror"
+_WARUM = frozenset({"warum", "wieso", "weshalb", "why"})                  # "warum nicht ...", "why not"
+_GEGEN = frozenset({"gegen", "against"})                                  # "nichts gegen Horror"
+_WISSEN = frozenset({"weiß", "weiss", "know"})                            # "ich weiß nicht ..."
+# Verneinung, die gar nicht dem Genre gilt: "keine Ahnung, was Lustiges",
+# "no problem with horror", "can't decide: comedy or drama", "wouldn't mind".
+_KEIN_NEIN = frozenset({"ahnung", "idea", "clue", "problem", "problems", "sorge", "sorgen", "worries",
+                        "matter", "angst", "fear", "mind", "decide", "sure", "entscheiden", "sicher"})
+_MUSS = frozenset({"muss", "müssen", "muessen", "muß", "brauchst", "braucht", "must"})
+_HABEN = frozenset({"have", "has", "need", "needs"})                       # "doesn't have to be"
+_ZU = frozenset({"zu", "too", "allzu", "overly"})                          # "nicht zu lange Komoedie"
+_VIEL = frozenset({"viel", "much", "many"})
+_VORZUG = frozenset({"lieber", "eher", "rather", "prefer", "prefers", "preferably", "preferred"})
+_MEHR = frozenset({"mehr", "more"})
+_SUBJEKT = frozenset({"ihr", "du", "es", "das", "wir", "sie", "man", "there", "you", "we", "they", "it", "i"})
+_FRAGE_VERB = frozenset({"habt", "hast", "haben", "gibt", "gibts", "ist", "sind", "kannst", "könnt",
+                         "koennt", "kann", "hättet", "hättest", "habts", "is", "are", "do", "does",
+                         "have", "has", "can", "could", "would"})
+# Verneinung hinter dem Genre: "Horror bitte nicht", "Horror mag ich nicht",
+# "Komoedie ja, Horror nein", "horror isn't our thing".
+_NACH_VOR = frozenset({"aber", "bitte", "please", "ich", "wir", "mag", "mögen", "moegen", "will", "wollen",
+                       "heute", "mal", "auch", "is", "are", "ist", "sind", "really", "wirklich", "eher",
+                       "für", "mich", "uns", "me", "us", "for", "filme", "film", "movies", "movie",
+                       "sowas", "finde", "find", "gucke", "schaue", "schauen", "watch", "lieber"})
+_NACH_NEG = frozenset({"nein", "nö", "noe", "nee", "nope", "no", "nicht", "not", "keinesfalls"})
+_NACH_DANACH = frozenset({"so", "gern", "gerne", "mehr", "more", "again", "wieder", "schon", "bitte",
+                          "please", "danke", "thanks", "heute", "today", "tonight", "our", "my", "thing",
+                          "cup", "of", "tea", "mein", "meins", "unser", "ding", "sache", "wirklich",
+                          "really", "sehr", "mal", "bloß", "lieber", "eher", "für", "mich", "me", "us",
+                          "uns", "for", "leiden", "ausstehen", "abhaben"})
+_NEIN_ANTWORT = re.compile(r"(?:aber\s+)?(?:heute\s+)?(?:bitte\s+|please\s+)?(?:nein|nö|noe|nee|nope|no|nicht|bloß nicht|lieber nicht"
+                           r"|eher nicht|auf keinen fall)(?:\s+(?:danke|thanks|bitte|please))?")
+_USW = re.compile(r"\s*(?:,\s*)?(?:usw|etc|u\.\s*s\.\s*w|oder so|oder sowas|und so weiter|und so|or so"
+                  r"|and so on|or something)(?![\wäöüß])")
+_F = "|".join(sorted(_FUELL, key=len, reverse=True))
+_VOR_LISTE = r"-?\s*(?:(?:" + _F + r")(?![\wäöüß])\s*)*,?\s*"
+_NACH_LISTE = r"(?:\s+(?:" + _F + r")(?![\wäöüß]))*\s*"
+# Aufzaehlung zwischen zwei Genre-Woertern: "Horror oder Thriller", "horror
+# films or war films", "Horror-, Kriegs- oder Actionfilme", "Horror/Thriller".
+_LISTE_ODER = re.compile(_VOR_LISTE + r"(?:/|(?:oder|or|bzw\.?|beziehungsweise)(?![\wäöüß]))" + _NACH_LISTE)
+_LISTE_UND = re.compile(_VOR_LISTE + r"(?:&|(?:und|and|sowie)(?![\wäöüß]))\s*")
+_LISTE_KOMMA = re.compile(r"\s*(?:(?:" + _F + r")(?![\wäöüß])\s*)*," + _NACH_LISTE)
+_LISTE_STRICH = re.compile(r"-\s*,?\s*")
+# Zwei Genre-Woerter als eine Sache: "romantische Komoedie", "Horror-Komoedie",
+# "Komoedie mit Romantik".
+_ZUSAMMEN = re.compile(r"\s+|-|\s+(?:mit|with)\s+(?:(?:" + _F + r")(?![\wäöüß])\s+)*")
+# Englisches "war" nur in englischem Text ("Es war ein langer Tag" ist kein Krieg).
+_DE_WOERTER = frozenset({"der", "die", "das", "und", "ist", "ein", "eine", "einen", "kein", "keine",
+                         "keinen", "nicht", "nichts", "mit", "ohne", "für", "bitte", "es", "ich", "wir",
+                         "heute", "was", "auch", "aber", "oder", "mal", "noch", "schon", "zu", "nach",
+                         "über", "sind", "haben", "habt", "gibt", "lieber", "eher", "gerne", "gern",
+                         "letzte", "letzten", "tag", "abend", "mag", "will", "sehr", "er", "sie"})
+_EN_WOERTER = frozenset({"the", "a", "an", "and", "or", "no", "not", "nothing", "without", "with",
+                         "something", "anything", "please", "movie", "movies", "films", "i", "we", "want",
+                         "like", "for", "tonight", "today", "some", "any", "but", "nor", "neither", "is",
+                         "are", "of", "about", "me"})
+_WAR_DANACH = frozenset({"movie", "movies", "film", "films", "drama", "dramas", "story", "stories", "epic",
+                         "epics", "thriller", "thrillers", "documentary", "documentaries", "flick", "flicks"})
 # Anteile der Skalenbreite (Begruendung oben).
 MOOD_GENRE_ZIEL = 0.6
 MOOD_GENRE_DECKEL = 1.0
 MOOD_GENRE_RANG = 1.0
+
+
+def _satzteil(t: str, a: int) -> tuple[int, str, bool, bool]:
+    """(Anfang, Grenzwort, nach_verneinung, erster_im_satz) des Satzteils vor Position a.
+
+    Ein Komma beendet eine Verneinung nur, wenn sie davor schon ihr Ziel hat:
+    "Kein Horror, Komoedie" ja, "nichts, was gruselig ist" nein.
+    """
+    anfang, grenze, nach_nein, erster = 0, "", False, True
+    for g in _GRENZE.finditer(t, 0, a):
+        tok = g.group().strip()
+        if tok == ",":
+            stueck = _WORT.findall(t[anfang:g.start()])
+            idx = max((x for x, w in enumerate(stueck) if w in _VERNEINUNG), default=None)
+            if idx is not None and all(w in _OBJEKT_FUELL for w in stueck[idx + 1:]):
+                continue
+            nach_nein = idx is not None
+            erster = False
+        elif _SATZENDE.fullmatch(tok):
+            nach_nein, erster = False, True
+        else:
+            nach_nein, erster = False, False
+        anfang, grenze = g.end(), tok
+    return anfang, grenze, nach_nein, erster
+
+
+def _ist_deutsch(t: str) -> bool:
+    w = _WORT.findall(t)
+    de = sum(x in _DE_WOERTER for x in w)
+    return de > 0 and de >= sum(x in _EN_WOERTER for x in w)
+
+
+def _nein_dahinter(t: str, e: int) -> Optional[int]:
+    """Verneinung hinter dem Genre-Wort: "Horror bitte nicht", "Horror, nein danke".
+
+    Gibt das Ende der Verneinung in ``t`` zurueck (fuer ohne_verneintes),
+    sonst ``None``."""
+    rest = t[e:]
+    m = _SATZZEICHEN.search(rest)
+    seg = rest[:m.start()] if m else rest
+    ws = _WORT.findall(seg)
+    k = 0
+    while k < len(ws) and ws[k] in _NACH_VOR:
+        k += 1
+    if k < len(ws) and ws[k] in _NACH_NEG and all(w in _NACH_DANACH for w in ws[k + 1:]):
+        return e + len(seg)
+    if not ws and m and m.group().strip() in (",", "?", ":", "–", "—", "-"):
+        weiter = rest[m.end():]
+        m2 = _SATZZEICHEN.search(weiter)
+        teil = weiter[:m2.start()] if m2 else weiter
+        if _NEIN_ANTWORT.fullmatch(teil.strip()):
+            return e + m.end() + len(teil)
+    return None
+
+
+def _letztes_wort(t: str, wort: str, bis: int) -> int:
+    """Anfang des letzten ganzen Worts ``wort`` vor Position ``bis``."""
+    treffer = list(re.finditer(r"(?<![\wäöüß])" + re.escape(wort) + r"(?![\wäöüß])", t[:bis]))
+    return treffer[-1].start() if treffer else bis
+
+
+def _verneinung(t: str, a: int, e: int, genre_starts: set[int]) -> dict:
+    """Stufe ("ja"|"halb"|"nein") des Genre-Worts t[a:e] und was dazu fuehrte.
+
+    ``von``/``bis``: bei "nein" die ganze Verneinung in ``t`` ("keine Lust auf
+    Horror", "Horror bitte nicht") - die nimmt ohne_verneintes vor der Suche
+    heraus. Sonst nur das Genre-Wort."""
+    anfang, grenze, nach_nein, erster = _satzteil(t, a)
+    info = {"art": "ja", "undhart": False, "kontrast": grenze in _KONTRAST, "nach_nein": nach_nein,
+            "von": a, "bis": e}
+
+    def stufe(art: str, undhart: bool = False, von: Optional[int] = None,
+              bis: Optional[int] = None) -> dict:
+        info["art"], info["undhart"] = art, undhart
+        if von is not None:
+            info["von"] = von
+        if bis is not None:
+            info["bis"] = bis
+        return info
+
+    def oder_dahinter(sonst: str) -> dict:
+        ende = _nein_dahinter(t, e)
+        return stufe("nein", bis=ende) if ende else stufe(sonst)
+
+    vorn = t[:a]
+    phrase = _VERNEINUNG_PHRASE.search(vorn)
+    if phrase:
+        davor = _WORT.findall(vorn[:phrase.start()])
+        return stufe("ja" if davor and davor[-1] in _NICHTS | {"none"} else "nein", True,
+                     von=phrase.start())
+    if a and t[a - 1] == "-" and (a == 1 or t[a - 2].isspace()):
+        return stufe("nein", von=a - 1)                          # "comedy -horror"
+    satz = _WORT.findall(t[max((m.end() for m in _SATZENDE.finditer(t, 0, a)), default=0):a])
+    kern = [w for w in satz if w not in _FUELL or w == "noch"]
+    if kern and (kern[-1] == "nor" or (kern[-1] == "noch" and {"weder", "neither"} & set(kern[:-1]))):
+        return stufe("nein", True, von=_letztes_wort(t, kern[-1], a))   # "weder Horror noch Krieg"
+    if kern and kern[-1] in ("als", "than", "over") and _VORZUG & set(kern[:-1]):
+        return stufe("nein", von=_letztes_wort(t, kern[-1], a))  # "lieber Komoedie als Horror"
+    if kern and kern[-1] in ("als", "than") and _MEHR & set(kern[:-1]):
+        return stufe("halb")                                     # "mehr Komoedie als Horror"
+
+    ws = [(m.group(), anfang + m.start()) for m in _WORT.finditer(t[anfang:a])]
+    woerter = [w for w, _p in ws]
+
+    def frei(x: int) -> bool:
+        w, p = ws[x]
+        return w not in _FUELL and w not in _VERNEINUNG and w not in _SCHWACH and w not in _KONJ \
+            and p not in genre_starts
+
+    # Klares Nein: zwischen Verneinung und Genre nur Fuellwoerter, hoechstens
+    # ein Eigenschaftswort direkt davor (in langen Wendungen wie "not in the
+    # mood for a sad drama") und eine Aufzaehlung ("nichts mit Zombies oder Horror").
+    j, klar, konj, mit, fuell = None, False, None, False, 0
+    x = len(ws) - 1
+    adj = x >= 0 and frei(x)
+    if adj:
+        x -= 1
+    while x >= 0:
+        w = woerter[x]
+        if w in _VERNEINUNG or w in _SCHWACH:
+            j, klar = x, True
+            break
+        if w in _FUELL:
+            fuell += 1
+            mit = mit or w in _MIT
+            x -= 1
+            continue
+        if konj is None and w in _KONJ:
+            y = x - 1
+            while y >= 0 and woerter[y] in _FUELL:
+                y -= 1
+            if y >= 0 and frei(y):
+                konj, x = w, y - 1
+                continue
+        break
+    if klar and adj and fuell < 2:
+        j, klar = None, False
+    if j is None:                                    # sonst: eines der drei Woerter davor
+        for x in range(len(ws) - 1, max(len(ws) - 4, -1), -1):
+            if woerter[x] in _VERNEINUNG or woerter[x] in _SCHWACH:
+                j = x
+                break
+    if j is None:
+        return oder_dahinter("ja")
+
+    neg = woerter[j]
+    nach = woerter[j + 1] if j + 1 < len(ws) else ""
+    nach2 = woerter[j + 2] if j + 2 < len(ws) else ""
+    vor = woerter[j - 1] if j else ""
+    davor = woerter[:j]
+    ende = _SATZZEICHEN.search(t[e:])
+    frage = bool(woerter) and (
+        (woerter[0] in _FRAGE_VERB and (woerter[0] == "gibts" or (woerter[1:2] and woerter[1] in _SUBJEKT)
+                                       or (woerter[1:3] and woerter[1] in ("nicht", "not")
+                                           and len(woerter) > 2 and woerter[2] in _SUBJEKT)))
+        or (erster and bool(ende) and ende.group().strip() == "?"))
+    vor_grenze = [w for w in _WORT.findall(t[:anfang]) if w != grenze][-1:] if anfang else []
+    if nach in _NUR or nach in _KEIN_NEIN:
+        return stufe("ja")
+    if neg in _NICHTS and (nach in _ALS or nach2 in _ALS or nach == "like"):
+        return stufe("ja")                           # "nichts als", "nichts Besseres als", "nothing like"
+    if neg in _AUSSER and any(w in _KEIN | _NICHTS | {"none"} for w in davor):
+        return stufe("ja")                           # "keine Filme ausser Komoedien"
+    if neg in {"nicht", "not"} | _KEIN and any(w in _WARUM for w in davor):
+        return stufe("ja")                           # "Warum nicht eine Komoedie?"
+    if neg in _OHNE and not frage and (vor in ("nicht", "not") or (
+            len(davor) >= 2 and davor[-2] in _KEIN and vor not in _VERNEINUNG and vor not in _KONJ)):
+        return stufe("ja")                           # "nicht ohne Humor", "kein Film ohne Humor"
+    if nach in _ZU and j + 2 < len(ws):
+        return stufe("halb" if nach2 in _VIEL else "ja")   # "nicht zu lange Komoedie"
+    if neg in _SCHWACH or nach in _GEGEN or vor in _WISSEN:
+        return oder_dahinter("halb")                 # "nix gegen Horror, aber heute nicht"
+    if neg in ("nicht", "not") and (vor in _MUSS or vor_grenze and vor_grenze[0] in _MUSS
+                                    or (nach in _HABEN and nach2 == "to")):
+        return stufe("halb")                         # "muss nicht lustig sein", "doesn't have to be"
+    if frage and neg not in _OHNE:
+        return stufe("halb")                         # "Habt ihr keine Komoedie?"
+    if not klar:
+        return oder_dahinter("halb")                 # "kein Horror und Thriller auch nicht"
+    undhart = neg in _UND_HART or mit
+    if konj in _UND_KONJ and not undhart:
+        return stufe("halb")
+    if re.match(r"\s+(?:ohne|without)\s", t[e:]):
+        return stufe("halb")                         # "keine Action ohne Humor"
+    return stufe("nein", undhart, von=ws[j][1])
+
+
+# Ein Wunsch ist kurz; die Begrenzung haelt eingefuegte Romane billig.
+_LESEN_MAX = 1000
+_CANNOT = re.compile("cannot")
+
+
+def _normalisiert(text: Optional[str]) -> tuple[str, Optional[list[int]]]:
+    """Der Text, wie die Genre-Erkennung ihn liest (klein, "don't" -> "do
+    not"), und je Zeichen seine Stelle im Original - damit sich eine
+    Fundstelle im Original wiederfinden laesst. ``None`` statt der Karte, wenn
+    das Kleinschreiben die Laenge aendert (sehr seltene Sonderzeichen)."""
+    roh = (text or "")[:_LESEN_MAX]
+    t = roh.lower()
+    karte: Optional[list[int]] = list(range(len(t))) if len(t) == len(roh) else None
+    for rx, ersatz in ((_CANNOT, "can not"), (_NT, " not"), (_NT_OHNE, r"\1 not")):
+        teile, neu_karte, pos = [], [], 0
+        for m in rx.finditer(t):
+            r = m.expand(ersatz)
+            teile += [t[pos:m.start()], r]
+            if karte is not None:
+                neu_karte += karte[pos:m.start()]
+                # Gleicher Anfang und gleiches Ende behalten ihre Stelle, der
+                # Rest zeigt auf das erste abweichende Zeichen: "dont" -> "do
+                # not" legt "not" auf das "n", damit "do" stehen bleibt.
+                o = m.group()
+                vorn = 0
+                while vorn < min(len(o), len(r)) and o[vorn] == r[vorn]:
+                    vorn += 1
+                hinten = 0
+                while (hinten < min(len(o), len(r)) - vorn
+                       and o[-1 - hinten] == r[-1 - hinten]):
+                    hinten += 1
+                for i in range(len(r)):
+                    if i < vorn:
+                        q = m.start() + i
+                    elif i >= len(r) - hinten:
+                        q = m.end() - (len(r) - i)
+                    else:
+                        q = m.start() + vorn
+                    neu_karte.append(karte[min(q, m.end() - 1)])
+            pos = m.end()
+        teile.append(t[pos:])
+        if karte is not None:
+            neu_karte += karte[pos:]
+            karte = neu_karte
+        t = "".join(teile)
+    return t, karte
+
+
+def _genres_lesen(text: Optional[str]) -> tuple[set[str], set[str]]:
+    """(genannte, ausgeschlossene) Genre-Namen einer Anfrage, klein geschrieben."""
+    ja, nein, _stellen = _genres_lesen_voll(text)
+    return ja, nein
+
+
+def _genres_lesen_voll(text: Optional[str]) -> tuple[set[str], set[str], list[tuple[int, int]]]:
+    """Wie _genres_lesen, dazu die Stellen im ORIGINALTEXT (Anfang, Ende), die
+    vor einer Vektorsuche heraus muessen: jede Verneinung eines Genres ("kein
+    Krimi", "Horror bitte nicht") und jede Nennung eines Genres, das am Ende
+    ausgeschlossen ist ("Der letzte Film war Horror, heute nichts Gruseliges")."""
+    t, karte = _normalisiert(text)
+    deutsch = _ist_deutsch(t)
+    roh = []
+    for i, (muster, _namen) in enumerate(_GENRE_MUSTER):
+        for m in muster.finditer(t):
+            if m.group() == "war" and deutsch:
+                naechstes = _WORT.search(t, m.end())
+                if not (naechstes and not t[m.end():naechstes.start()].strip()
+                        and naechstes.group() in _WAR_DANACH):
+                    continue
+            innen = {k for k, inn in enumerate(_GENRE_INNEN) if k != i and inn.search(m.group(), 1)}
+            roh.append((m.start(), m.end(), {i} | innen))
+    roh.sort(key=lambda r: (r[0], -r[1]))
+    treffer = []
+    for r in roh:
+        if not treffer or r[0] >= treffer[-1][1]:
+            treffer.append(r)
+    starts = {a for a, _e, _i in treffer}
+    st = [_verneinung(t, a, e, starts) for a, e, _i in treffer]
+    for k, (a, e, idx) in enumerate(treffer):
+        if len(idx) > 1:                              # "Horrorkomoedie": nur die Mischung
+            st[k]["art"] = "halb" if st[k]["art"] == "nein" else st[k]["art"]
+    for k in range(len(treffer)):
+        a, e, _i = treffer[k]
+        cur = st[k]
+        cur.setdefault("liste", False)
+        if k and cur["art"] != "nein" and st[k - 1]["art"] != "ja":
+            prev = st[k - 1]
+            zw = t[treffer[k - 1][1]:a]
+            # In einer verneinten Aufzaehlung gehoert das Bindewort mit zur
+            # Verneinung ("kein Horror[ oder Thriller]").
+            if _LISTE_STRICH.fullmatch(zw) or _LISTE_ODER.fullmatch(zw) or (
+                    _LISTE_KOMMA.fullmatch(zw) and prev.get("liste")):
+                cur.update(art=prev["art"], undhart=prev["undhart"], liste=True,
+                           von=treffer[k - 1][1])
+                continue
+            if _LISTE_UND.fullmatch(zw):
+                cur.update(art="nein" if prev["art"] == "nein" and prev["undhart"] else "halb",
+                           undhart=prev["undhart"], liste=True, von=treffer[k - 1][1])
+                continue
+        if cur["art"] == "ja" and cur["nach_nein"] and not cur["kontrast"]:
+            # Aufzaehlung hinter einer Verneinung: "Kein Horror, Krieg oder
+            # Thriller" ist unklar, "ohne Horror, Krieg und Thriller" nicht.
+            nxt = treffer[k + 1][0] if k + 1 < len(treffer) else None
+            zw_n = t[e:nxt] if nxt is not None else ""
+            if (nxt is not None and (_LISTE_ODER.fullmatch(zw_n) or _LISTE_UND.fullmatch(zw_n)
+                                     or _LISTE_KOMMA.fullmatch(zw_n))) or _USW.match(t[e:]):
+                prev = st[k - 1] if k else None
+                hart = bool(prev and prev["art"] == "nein" and prev["undhart"]
+                            and _LISTE_KOMMA.fullmatch(t[treffer[k - 1][1]:a]))
+                cur.update(art="nein" if hart else "halb", undhart=hart, liste=True,
+                           von=treffer[k - 1][1] if hart else cur["von"])
+    for k in range(len(treffer) - 1):                 # "keine romantische Komoedie"
+        if st[k]["art"] == "nein" and not st[k].get("liste") and _ZUSAMMEN.fullmatch(
+                t[treffer[k][1]:treffer[k + 1][0]]):
+            st[k]["art"] = "halb"
+            if st[k + 1]["art"] == "nein":
+                st[k + 1]["art"] = "halb"
+    ja: set[str] = set()
+    nein: set[str] = set()
+    nein_idx: set[int] = set()
+    for i, (_muster, namen) in enumerate(_GENRE_MUSTER):
+        mein = [(st[k], k) for k, tr in enumerate(treffer) if i in tr[2]]
+        hat_ja = [s for s, _k in mein if s["art"] == "ja"]
+        hat_nein = [s for s, _k in mein if s["art"] == "nein"]
+        if hat_ja and hat_nein:
+            # "nichts Lustiges, aber etwas Witziges": ja. "Der letzte Film war
+            # Horror, heute nichts Gruseliges": nein. "animated but not anime": unklar.
+            if any(s["kontrast"] for s in hat_ja):
+                ja |= namen
+            elif any(s["kontrast"] for s in hat_nein):
+                pass
+            else:
+                nein |= namen
+                nein_idx.add(i)
+        elif hat_ja:
+            ja |= namen
+        elif hat_nein:
+            nein |= namen
+            nein_idx.add(i)
+    stellen: list[tuple[int, int]] = []
+    if karte is not None:
+        for (a, e, idx), s_ in zip(treffer, st):
+            if s_["art"] == "nein":
+                von, bis = s_["von"], s_["bis"]
+            elif s_["art"] == "ja" and idx <= nein_idx:
+                von, bis = a, e
+            else:
+                continue
+            if 0 <= von < bis <= len(karte):
+                stellen.append((karte[von], karte[bis - 1] + 1))
+    return ja, nein, stellen
 
 
 def genres_aus_text(text: Optional[str]) -> set[str]:
@@ -131,16 +634,73 @@ def genres_aus_text(text: Optional[str]) -> set[str]:
 
     Ein verneintes Genre ("kein Horror", "ohne Krieg") zaehlt nicht.
     """
-    t = (text or "").lower()
-    gefunden: set[str] = set()
-    for muster, namen in _GENRE_MUSTER:
-        for m in muster.finditer(t):
-            davor = _WORT.findall(t[:m.start()])[-2:]
-            if any(w in _VERNEINUNG for w in davor):
-                continue
-            gefunden |= namen
-            break
-    return gefunden
+    return _genres_lesen(text)[0]
+
+
+def genres_verneint(text: Optional[str]) -> set[str]:
+    """Genre-Namen, die eine Anfrage ausdruecklich ausschliesst.
+
+    "nichts Lustiges", "kein Horror", "Komoedie ohne Krieg". Das
+    Einbettungsmodell versteht kein "nicht" - fuer "bitte nichts Lustiges"
+    lieferte es Komoedien. Wird dasselbe Genre auch bejaht ("nichts Lustiges,
+    aber etwas Witziges"), ist es nicht ausgeschlossen.
+    """
+    return _genres_lesen(text)[1]
+
+
+# Was nach dem Herausnehmen vorn oder hinten haengen bleibt ("Raub, aber").
+_RAND_VORN = re.compile(r"^(?:[\s,.;:–—-]|(?:aber|but|und|and|oder|or|sondern|jedoch|bitte|please)"
+                        r"(?![\wäöüß]))+", re.IGNORECASE)
+_RAND_HINTEN = re.compile(r"(?:[\s,;:–—-]|(?<![\wäöüß])(?:aber|but|und|and|oder|or|sondern|jedoch"
+                          r"|bitte|please))+$", re.IGNORECASE)
+
+
+def ohne_verneintes(text: Optional[str]) -> str:
+    """Die Anfrage ohne ihre ausgeschlossenen Teile - fuer die Vektorsuche.
+
+    Das Einbettungsmodell versteht kein "nicht": "Raub, aber kein Krimi"
+    landete mitten zwischen den Krimis, die der Genre-Filter danach alle
+    hinauswarf - es blieben 0 Treffer (Testbericht). Gesucht wird jetzt nur
+    nach "Raub"; den Krimi haelt weiter ohne_genres fern. Ohne Verneinung
+    kommt der Text unveraendert zurueck."""
+    text = text or ""
+    stellen = sorted(_genres_lesen_voll(text)[2])
+    if not stellen:
+        return text
+    teile, pos = [], 0
+    for von, bis in stellen:
+        if von > pos:
+            teile.append(text[pos:von])
+        pos = max(pos, bis)
+    teile.append(text[pos:])
+    rest = " ".join(" ".join(teile).split())
+    rest = re.sub(r"\s+([,.;:!?])", r"\1", rest)
+    rest = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", rest)
+    rest = _RAND_HINTEN.sub("", _RAND_VORN.sub("", rest))
+    return rest.strip()
+
+
+# Woerter ohne eigenen Inhalt fuer die Suche. Bleibt nach dem Herausnehmen
+# nur so etwas uebrig ("bitte", "ein Film, aber"), gibt es nichts zu suchen.
+_OHNE_INHALT = (_FUELL | _DE_WOERTER | _EN_WOERTER | _NACH_VOR | _NACH_DANACH | _KONTRAST | _VERNEINUNG
+                | _KONJ | _NACH_NEG | frozenset({
+                    "ja", "yes", "irgendetwas", "egal", "hauptsache", "einfach", "gut", "good",
+                    "schauen", "gucken", "abend", "nacht", "night", "evening", "something", "zusammen",
+                    "together", "gemeinsam", "vielleicht", "maybe", "eher", "lieber", "gerne"}))
+
+
+def hat_inhalt(text: Optional[str]) -> bool:
+    """Steht in der Anfrage noch etwas, wonach sich suchen laesst?"""
+    return any(len(w) > 1 and w not in _OHNE_INHALT and not w.isdigit()
+               for w in _WORT.findall((text or "").lower()))
+
+
+def ohne_genres(items: list[dict], verneint: set[str]) -> list[dict]:
+    """Titel ohne die ausgeschlossenen Genres."""
+    if not verneint:
+        return items
+    return [it for it in items
+            if not ({str(g).strip().lower() for g in (it.get("genres") or [])} & verneint)]
 
 
 def _genre_gewichten(items: list[dict], gefragt: set[str]) -> None:
@@ -168,6 +728,8 @@ def _genre_gewichten(items: list[dict], gefragt: set[str]) -> None:
 # behaupten darf ("diese Handschrift kennst du schon"). Eine einzige
 # Sternebewertung machte vorher Spielberg zum Lieblingsregisseur.
 REASON_MIN_BELEGE = 2
+# Genres, die eine Begruendung nennen darf: die ersten, wie auf den Karten.
+REASON_HAUPTGENRES = 2
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +868,9 @@ _T = {
         "keine_serie": "Keine Serien-Empfehlung gefunden.",
         "hinweis_alter": "Dazu gibt es in deiner Bibliothek nichts mit passender Altersfreigabe.",
         "hinweis_treffer": "Dazu findet die KI in deiner Bibliothek keine guten Treffer.",
+        "hinweis_ungefaehr": "Nichts trifft das genau – das kommt am nächsten.",
+        "hinweis_gesehen_ungefaehr": "Was genau dazu passt, hast du schon gesehen – das kommt am nächsten.",
+        "hinweis_profil": "Ohne das Ausgeschlossene – das passt sonst am besten zu dir.",
     },
     "en": {
         "n_pl_film": "movies", "n_pl_serie": "series",
@@ -420,6 +985,9 @@ _T = {
         "keine_serie": "No series recommendation found.",
         "hinweis_alter": "Nothing in your library has a matching age rating.",
         "hinweis_treffer": "The AI finds no good matches for this in your library.",
+        "hinweis_ungefaehr": "Nothing matches this exactly – these come closest.",
+        "hinweis_gesehen_ungefaehr": "You have already seen what matches this exactly – these come closest.",
+        "hinweis_profil": "Leaving out what you excluded – these suit you best otherwise.",
     },
 }
 
@@ -863,7 +1431,8 @@ def _rewatch_candidates(user_id: int, exclude_ids: set[str], n: int) -> list[dic
         return []
     rows.sort(key=lambda w: (w.last_played is not None,
                              w.last_played or datetime.min))
-    picked = _hydrate([{"movie_id": w.movie_id, "score": 0.0} for w in rows[:n * 3]])
+    from inhaltsfilter import ohne_heikles
+    picked = ohne_heikles(_hydrate([{"movie_id": w.movie_id, "score": 0.0} for w in rows[:n * 3]]))
     last_by_id = {w.movie_id: w.last_played for w in rows}
     out = []
     for c in picked:
@@ -919,7 +1488,13 @@ def _cache_get(key: str, allow_stale: bool = False) -> Optional[dict]:
         return payload
 
 
-def _cache_put(key: str, payload: dict):
+def _cache_put(key: str, payload: dict, beginn: Optional[datetime] = None):
+    """``beginn``: wann die Berechnung dieses Stands anfing. Wurde der
+    Zwischenspeicher der Person seither verworfen (Titel entzogen, Konto
+    entfernt - sichtbarkeit.zwischenspeicher_veraltet), wird NICHT
+    geschrieben: der Stand kennt die alte Sichtbarkeit, sein freier Text
+    koennte einen jetzt verborgenen Titel nennen. Geprueft wird nach dem
+    Schreiben, vor dem Commit (sichtbarkeit.festschreiben)."""
     with get_session() as s:
         row = s.get(RecommendationCache, key)
         pj = json.dumps(payload, default=str)
@@ -929,7 +1504,7 @@ def _cache_put(key: str, payload: dict):
         else:
             s.add(RecommendationCache(
                 key=key, payload_json=pj, created_at=datetime.utcnow()))
-        s.commit()
+        sichtbarkeit.festschreiben(s, key, beginn)
 
 
 def _daily_key(user_id: int, tag: str, sprache: str) -> str:
@@ -1032,15 +1607,98 @@ def _auswahl_sichtbar(payload: dict, sicht) -> bool:
     return not fod or sicht.eintrag(fod)
 
 
-def invalidate_user_cache(user_id: int):
+def invalidate_user_cache(user_id: int, tagesauswahl: bool = True):
+    """Zwischengespeicherte Empfehlungen einer Person verwerfen.
+
+    ``tagesauswahl=False`` (Bewerten, Ausblenden): der Film des Tages samt
+    Kurator-Text bleibt. Vorher wurde er mitgeloescht, und der naechste
+    Seitenaufruf rechnete mechanisch neu - im Test wurde aus "The Batman ·
+    KI-kuratiert" mitten am Tag "Overdrive" ohne KI-Text. Ein ausgeblendeter
+    Titel verschwindet trotzdem (daily_for filtert beim Ausliefern); das neue
+    Profil greift im naechsten Lauf.
+
+    Serie der Woche und "Fehlt in deiner Sammlung" bleiben seit 12/2026 in
+    jedem Fall stehen. Vorher fielen sie bei jedem Stern und jedem Favoriten
+    weg: die Fehlt-Liste kam dann bis zur Nacht nur mit Standardtexten
+    ("Fans von ... moegen ihn oft auch"), auch nach "Rueckgaengig", und die
+    Serie der Woche wurde mitten in der Woche neu gewaehlt (einmal fehlte sie
+    im Test ganz). Auch der naechtliche Lauf (tagesauswahl=True) loeschte
+    beide - die Fehlt-Liste entstand so jede Nacht neu statt alle 6 Tage.
+    Jetzt bekommt die Fehlt-Liste nur eine Marke: missing.is_stale rechnet sie
+    in der naechsten Nacht neu. Die Serie der Woche gilt die Woche lang;
+    eine ausgeblendete ersetzt weekly_series_pick beim Ausliefern."""
     with get_session() as s:
         rows = s.exec(
             select(RecommendationCache).where(
                 RecommendationCache.key.like(f"u:{user_id}:%"))
         ).all()
         for r in rows:
+            if ":weekly:" in r.key:
+                continue
+            if ":missing:" in r.key:
+                try:
+                    payload = json.loads(r.payload_json)
+                except Exception:
+                    s.delete(r)
+                    continue
+                if not payload.get("profil_geaendert"):
+                    payload["profil_geaendert"] = True
+                    r.payload_json = json.dumps(payload, ensure_ascii=False)
+                    s.add(r)
+                continue
+            if not tagesauswahl and (":daily:" in r.key or ":tagesvor:" in r.key):
+                continue
             s.delete(r)
         s.commit()
+
+
+def tagesauswahl_sichern(user_id: int, item_id: str) -> None:
+    """Vor dem Ausblenden: ist ``item_id`` heute Film des Tages, die Auswahl
+    beiseitelegen. "Rueckgaengig" holt sie zurueck (tagesauswahl_zurueck) -
+    sonst stuende nach dem Neuladen der Ersatzfilm da, den "Ausblenden"
+    gerade berechnet hat, obwohl die Person die Ausblendung zuruecknahm.
+    Eigener Schluessel (":tagesvor:"), damit die Suche nach Tagesauswahlen
+    (Stand von gestern, letzte Filme des Tages) ihn nicht findet."""
+    beginn = datetime.utcnow()      # vor dem Lesen (siehe _cache_put)
+    tag = datetime.utcnow().strftime("%Y-%m-%d")
+    with get_session() as s:
+        rows = s.exec(select(RecommendationCache).where(
+            RecommendationCache.key.like(f"u:{user_id}:daily:{tag}:%"))).all()
+        for r in rows:
+            try:
+                fod = (json.loads(r.payload_json).get("film_of_day") or {}).get("movie_id")
+            except Exception:
+                continue
+            if fod == item_id:
+                s.merge(RecommendationCache(key=r.key.replace(":daily:", ":tagesvor:", 1),
+                                            payload_json=r.payload_json, created_at=r.created_at))
+        sichtbarkeit.festschreiben(s, f"u:{user_id}:", beginn)
+
+
+def tagesauswahl_zurueck(user_id: int, item_id: str) -> int:
+    """Nach "Rueckgaengig": die beiseitegelegte Auswahl wieder einsetzen.
+    Gibt zurueck, wie viele (je Sprache) zurueckkamen."""
+    beginn = datetime.utcnow()      # vor dem Lesen (siehe _cache_put)
+    tag = datetime.utcnow().strftime("%Y-%m-%d")
+    n = 0
+    with get_session() as s:
+        rows = s.exec(select(RecommendationCache).where(
+            RecommendationCache.key.like(f"u:{user_id}:tagesvor:{tag}:%"))).all()
+        for r in rows:
+            try:
+                fod = (json.loads(r.payload_json).get("film_of_day") or {}).get("movie_id")
+            except Exception:
+                fod = None
+            if fod == item_id:
+                s.merge(RecommendationCache(key=r.key.replace(":tagesvor:", ":daily:", 1),
+                                            payload_json=r.payload_json, created_at=r.created_at))
+                n += 1
+            s.delete(r)
+        # Seither entzogen: die beiseitegelegte Auswahl ist ohnehin geloescht
+        # und kommt nicht zurueck.
+        if not sichtbarkeit.festschreiben(s, f"u:{user_id}:", beginn):
+            return 0
+    return n
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1709,71 @@ def invalidate_user_cache(user_id: int):
 COLLAB_WEIGHT = 0.5
 # So viele TMDB-Treffer aus der Bibliothek kommen zusaetzlich in den Pool.
 COLLAB_POOL = 40
+
+
+def _reihen_index() -> dict[str, list[str]]:
+    """Reihe -> ihre Filme in Erscheinungsreihenfolge (Jahr, dann Name)."""
+    reihen: dict[str, list[tuple]] = {}
+    with get_session() as s:
+        for m in s.exec(select(Movie)).all():
+            for cid in (x.strip() for x in (m.collection_ids or "").split(",")):
+                if cid:
+                    reihen.setdefault(cid, []).append((m.year or 9999, m.name or "", m.id))
+    return {cid: [i for _, _, i in sorted(teile)] for cid, teile in reihen.items()}
+
+
+def fruehere_teile(movie_id: str, collection_ids, index: Optional[dict] = None) -> list[str]:
+    """Filme derselben Reihe(n), die VOR ``movie_id`` erschienen sind, frueheste zuerst."""
+    index = _reihen_index() if index is None else index
+    out: list[str] = []
+    for cid in collection_ids or []:
+        teile = index.get(cid) or []
+        if movie_id in teile:
+            for i in teile[:teile.index(movie_id)]:
+                if i not in out:
+                    out.append(i)
+    return out
+
+
+def reihenfolge_beachten(kandidaten: list[dict], gesehen: set[str],
+                         ausgeblendet: set[str], verborgen: set[str]) -> list[dict]:
+    """Keinen spaeteren Teil einer Reihe vorschlagen, solange ein frueherer
+    ungesehen ist.
+
+    Im Test kam "Ant-Man and the Wasp: Quantumania" als Film des Tages,
+    obwohl Teil 2 ungesehen war, und "Fast & Furious 9" vor Teil 8. Nur
+    "Weiterschauen" und die Detailseite kannten die Reihenfolge. Jetzt rueckt
+    an die Stelle eines solchen Titels der frueheste ungesehene Teil - mit
+    dessen Wertung, denn gewollt ist ja die Reihe. Steht der schon in der
+    Liste, faellt der spaetere Teil weg.
+
+    ``verborgen``: Titel, die das Konto nicht sehen darf - ein solcher
+    frueherer Teil haelt nichts auf, schauen kann man ihn ja nicht.
+    ``ausgeblendet`` ("nicht interessiert"): wer Teil 2 nicht will, will Teil 3
+    kaum - der spaetere Teil faellt dann weg, ohne Ersatz.
+    """
+    if not kandidaten:
+        return kandidaten
+    index = _reihen_index()
+    vorhanden = {c.get("movie_id") for c in kandidaten}
+    out: list[dict] = []
+    for c in kandidaten:
+        if c.get("media_type", "movie") != "movie" or not c.get("collection_ids"):
+            out.append(c)
+            continue
+        offen = [i for i in fruehere_teile(c["movie_id"], c["collection_ids"], index)
+                 if i not in gesehen and i not in verborgen]
+        if not offen:
+            out.append(c)
+            continue
+        ersatz = offen[0]
+        if ersatz in vorhanden or ersatz in ausgeblendet:
+            continue
+        neu = next(iter(_hydrate([{"movie_id": ersatz, "score": c.get("score", 0.0)}])), None)
+        if neu:
+            vorhanden.add(ersatz)
+            out.append(neu)
+    return out
 
 
 def daily_candidates(user_id: int, profile: dict, hidden: set[str]) -> list[dict]:
@@ -1068,10 +1791,20 @@ def daily_candidates(user_id: int, profile: dict, hidden: set[str]) -> list[dict
     # von ``hidden`` fallen sie auch aus dem TMDB-Anteil (_blend_candidates).
     verborgen = sichtbarkeit.laden(user_id).verborgen()
     hidden = set(hidden) | verborgen
-    raw = search_by_text(profile_to_query_text(profile), k=60 + len(seen),
-                         exclude_ids=verborgen)
+    import kennenlernen
+    # Nur Filme: ohne Typfilter liefert die Suche Filme UND Serien, und eine
+    # Serie als "Film des Tages" fuehrte auf /movie/<id> ins Leere (404).
+    raw = search_by_text(kennenlernen.profiltext(user_id, profile), k=60 + len(seen),
+                         exclude_ids=verborgen, media_type="movie")
     unseen = [r for r in raw if r["movie_id"] not in seen and r["movie_id"] not in hidden]
-    return _blend_candidates(user_id, profile, unseen, hidden)
+    # Reihenfolge erst nach dem Mischen: auch TMDB-Treffer koennen spaetere
+    # Teile sein. Der Kurator waehlt aus genau dieser Liste (curator).
+    # No-Go-Genres aus dem Kennenlernen fallen heraus (kennenlernen.ohne_nogos),
+    # Dokus ueber reale Verbrechen ebenso (inhaltsfilter).
+    from inhaltsfilter import ohne_heikles
+    return ohne_heikles(kennenlernen.ohne_nogos(user_id, reihenfolge_beachten(
+        _blend_candidates(user_id, profile, unseen, hidden),
+        seen, set(hidden) - set(verborgen), verborgen)))
 
 
 def _blend_candidates(user_id: int, profile: dict, vector_hits: list[dict],
@@ -1092,11 +1825,46 @@ def _blend_candidates(user_id: int, profile: dict, vector_hits: list[dict],
     seen = profile["seen_ids"]
     collab = {k: v for k, v in collab.items()
               if v["score"] > 0 and k not in seen and k not in hidden}
-    if not collab:
+    # Selbst in Seerr angefragte Filme (seerr.py): ein leichter Schub, der
+    # ueber BONUS_TAGE abnimmt. Ohne Seerr leer - dann bleibt alles wie vorher.
+    skala = 0.0
+    try:
+        import seerr
+        skala = seerr.BONUS_SKALA
+        schub = {k: f for k, f in seerr.bonus(user_id, media_type="movie").items()
+                 if k not in seen and k not in hidden}
+    except Exception as e:
+        log.warning("Seerr-Anfragen nicht verfuegbar: %s", e)
+        schub = {}
+    if not collab and not schub:
         return _hydrate(vector_hits)
+    if not collab:
+        # Ohne TMDB-Signal bleibt es beim Vektor-Ranking von vorher, mit seinen
+        # Werten; der Schub wird auf dessen Spannweite umgerechnet. Ein
+        # angefragter Film ausserhalb der Treffer steigt am unteren Ende ein.
+        roh = {h["movie_id"]: h["score"] for h in vector_hits}
+        lo = min(roh.values(), default=0.0)
+        breite = (max(roh.values(), default=0.0) - lo) or 1.0
+        for k in schub:
+            roh.setdefault(k, lo)
+        scored = [{"movie_id": i, "score": (round(w + skala * breite * schub[i], 4) if i in schub else w)}
+                  for i, w in roh.items()]
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        hydrated = _hydrate(scored)
+        for h in hydrated:
+            if h["movie_id"] in schub:
+                h["angefragt"] = True
+        return hydrated
 
     ids = [h["movie_id"] for h in vector_hits]
     for k in sorted(collab, key=lambda k: collab[k]["score"], reverse=True)[:COLLAB_POOL]:
+        if k not in ids:
+            ids.append(k)
+    # Die Spannweite fuer die Normierung kommt nur aus Treffern und TMDB-
+    # Signal: ein zusaetzlich aufgenommener angefragter Film soll die Werte
+    # der anderen nicht verschieben (er wird auf 0..1 begrenzt).
+    n_basis = len(ids)
+    for k in schub:
         if k not in ids:
             ids.append(k)
 
@@ -1112,15 +1880,16 @@ def _blend_candidates(user_id: int, profile: dict, vector_hits: list[dict],
     def _vec(i: str) -> float:
         return sims.get(i, vec_by_id.get(i, 0.0))
 
-    vals = [_vec(i) for i in ids]
+    vals = [_vec(i) for i in ids[:n_basis]]
     lo, hi = min(vals), max(vals)
     cmax = max(v["score"] for v in collab.values())
     scored = []
     for i in ids:
-        v = (_vec(i) - lo) / (hi - lo) if hi > lo else 0.5
+        v = min(1.0, max(0.0, (_vec(i) - lo) / (hi - lo))) if hi > lo else 0.5
         c = collab[i]["score"] / cmax if i in collab else 0.0
         scored.append({"movie_id": i,
-                       "score": round((1 - COLLAB_WEIGHT) * v + COLLAB_WEIGHT * c, 3)})
+                       "score": round((1 - COLLAB_WEIGHT) * v + COLLAB_WEIGHT * c
+                                      + skala * schub.get(i, 0.0), 3)})
     scored.sort(key=lambda x: x["score"], reverse=True)
 
     # "Fans von ..." nennt Titel aus der eigenen Historie. Ist einer davon fuer
@@ -1141,7 +1910,158 @@ def _blend_candidates(user_id: int, profile: dict, vector_hits: list[dict],
         if h["movie_id"] in collab:
             h["tmdb_because"] = [b for b in collab[h["movie_id"]]["because"]
                                  if b not in verborgene_namen][:3]
+        if h["movie_id"] in schub:
+            h["angefragt"] = True          # fuer den Kurator (curator._cand_line)
     return hydrated
+
+
+# ---------------------------------------------------------------------------
+# Eine Tagesauswahl fuer beide Sprachen (Nachtest 03.12.2026)
+# ---------------------------------------------------------------------------
+# Der Zwischenspeicher gilt weiter je Sprache (die Texte stehen darin), aber
+# eine zweite Sprache rechnet nicht mehr selbst: gibt es heute schon eine
+# Auswahl in der anderen, uebernimmt sie deren Titel. Mechanische Texte
+# entstehen neu, die Saetze des Modells uebersetzt uebersetzen.py im
+# Hintergrund. Vorher rechnete Englisch mechanisch und kuratierte getrennt -
+# im Test stand dort ein anderer Film des Tages ohne KI-Texte.
+
+def _ki_saetze(payload: dict) -> dict[str, str]:
+    """movie_id -> Satz des Modells (Kurator, Rangliste, Begruendung) einer
+    Tagesauswahl. Der Film des Tages zuletzt: sein Satz gilt."""
+    out: dict[str, str] = {}
+    for e in payload.get("ranking") or []:
+        if isinstance(e, dict) and e.get("movie_id") and e.get("grund"):
+            out[e["movie_id"]] = e["grund"]
+    for feld in ("thematic", "exploration"):
+        for x in payload.get(feld) or []:
+            if isinstance(x, dict) and x.get("movie_id") and x.get("curator_reason"):
+                out[x["movie_id"]] = x["curator_reason"]
+    fod = payload.get("film_of_day")
+    if isinstance(fod, dict) and fod.get("movie_id"):
+        satz = fod.get("curator_reason") or payload.get("llm_reason")
+        if satz:
+            out[fod["movie_id"]] = satz
+    return out
+
+
+def _ki_saetze_einsetzen(payload: dict, saetze: dict[str, str], profile: dict,
+                         user_id: int, sprache: str) -> None:
+    """Saetze des Modells (movie_id -> Satz in ``sprache``) einsetzen; wo keiner
+    da ist, bleibt das Feld leer und die Oberflaeche nimmt den mechanischen
+    Text. Mechanische Texte entstehen hier in ``sprache`` neu."""
+    for e in payload.get("ranking") or []:
+        if isinstance(e, dict):
+            e["grund"] = saetze.get(e.get("movie_id"))
+    for x in payload.get("thematic") or []:
+        if isinstance(x, dict) and "curator_reason" in x:
+            x["curator_reason"] = saetze.get(x.get("movie_id"))
+    for x in payload.get("exploration") or []:
+        if not isinstance(x, dict):
+            continue
+        if "curator_reason" in x:
+            x["curator_reason"] = saetze.get(x.get("movie_id"))
+        x["exploration_reason"] = (x.get("curator_reason")
+                                   or _exploration_reason(profile, x, sprache))
+    fod = payload.get("film_of_day")
+    if isinstance(fod, dict) and fod.get("movie_id"):
+        if "curator_reason" in fod:
+            fod["curator_reason"] = saetze.get(fod["movie_id"])
+        payload["llm_reason"] = saetze.get(fod["movie_id"])
+        payload["reason"] = _mechanical_reason(profile, fod, user_id, sprache)
+    elif not fod:
+        payload["reason"] = _t("keine_kandidaten", sprache)
+        payload["llm_reason"] = None
+
+
+def _tagesauswahl_uebernehmen(user_id: int, tag: str, sprache: str,
+                              beginn: Optional[datetime]) -> bool:
+    """Heute gibt es eine Auswahl in einer anderen Sprache: dieselben Titel
+    unter dem Schluessel fuer ``sprache`` ablegen, Texte in ``sprache``.
+    Gibt zurueck, ob etwas uebernommen wurde."""
+    import copy
+    import uebersetzen
+    for quelle in uebersetzen.andere_sprachen(sprache):
+        q = _cache_get(_daily_key(user_id, tag, quelle))
+        if not q:
+            continue
+        neu = copy.deepcopy(q)
+        neu.pop("stale", None)
+        saetze = _ki_saetze(q)
+        profile = build_profile(user_id)
+        _ki_saetze_einsetzen(neu, {}, profile, user_id, sprache)
+        neu["uebernommen_aus"] = quelle
+        neu["quelle_erzeugt"] = q.get("generated_at")
+        _cache_put(_daily_key(user_id, tag, sprache), neu, beginn)
+        if saetze:
+            uebersetzen.im_hintergrund(
+                f"daily:{user_id}:{tag}:{sprache}",
+                lambda: _tagesauswahl_uebersetzen(user_id, tag, quelle, sprache))
+        return True
+    return False
+
+
+@sichtbarkeit.mit_sicht
+def _tagesauswahl_uebersetzen(user_id: int, tag: str, quelle: str, ziel: str) -> None:
+    """Hintergrund: die Saetze des Modells aus der Auswahl in ``quelle``
+    uebersetzen und in die uebernommene Auswahl ``ziel`` einsetzen - nur,
+    wenn die noch auf demselben Stand beruht."""
+    import uebersetzen
+    beginn = datetime.utcnow()      # vor dem Lesen (siehe _cache_put)
+    q = _cache_get(_daily_key(user_id, tag, quelle))
+    if not q:
+        return
+    saetze = _ki_saetze(q)
+    ids = list(saetze)[:uebersetzen.MAX_TEXTE]
+    neu = uebersetzen.uebersetzen([saetze[i] for i in ids], ziel)
+    if not neu:
+        return
+    key = _daily_key(user_id, tag, ziel)
+    z = _cache_get(key)
+    if (not z or z.get("uebernommen_aus") != quelle
+            or z.get("quelle_erzeugt") != q.get("generated_at")):
+        return          # inzwischen neu gerechnet oder neu uebernommen
+    _ki_saetze_einsetzen(z, dict(zip(ids, neu)), build_profile(user_id), user_id, ziel)
+    z["ki_uebersetzt"] = True
+    _cache_put(key, z, beginn)
+
+
+def _andere_tagesauswahl_verwerfen(user_id: int, tag: str, sprache: str) -> None:
+    """Nach einer neuen Auswahl in ``sprache``: die heutigen Staende der
+    anderen Sprachen verwerfen, damit sie die neue uebernehmen."""
+    import uebersetzen
+    keys = [_daily_key(user_id, tag, s) for s in uebersetzen.andere_sprachen(sprache)]
+    with get_session() as s:
+        for k in keys:
+            row = s.get(RecommendationCache, k)
+            if row:
+                s.delete(row)
+        s.commit()
+
+
+def _rotation_spiegeln(user_id: int, tag: str, sprache: str, payload: dict) -> None:
+    """"Neuer Vorschlag" in einer Sprache: die anderen Sprachen zeigen
+    denselben neuen Film des Tages - mit dem Satz aus IHRER Rangliste (der
+    ist in ihrer Sprache) und der mechanischen Begruendung in ihrer Sprache."""
+    import uebersetzen
+    fod = payload.get("film_of_day") or {}
+    mid = fod.get("movie_id")
+    if not mid:
+        return
+    beginn = datetime.utcnow()
+    for andere in uebersetzen.andere_sprachen(sprache):
+        key = _daily_key(user_id, tag, andere)
+        z = _cache_get(key)
+        if not z or (z.get("film_of_day") or {}).get("movie_id") == mid:
+            continue
+        grund = next((e.get("grund") for e in z.get("ranking") or []
+                      if isinstance(e, dict) and e.get("movie_id") == mid), None)
+        z["film_of_day"] = dict(fod)
+        z["reason"] = _mechanical_reason(build_profile(user_id), fod, user_id, andere)
+        z["llm_reason"] = grund
+        z["shown_ids"] = list(payload.get("shown_ids") or [])
+        for feld in ("thematic", "exploration"):
+            z[feld] = [t for t in z.get(feld) or [] if t.get("movie_id") != mid]
+        _cache_put(key, z, beginn)
 
 
 @sichtbarkeit.mit_sicht
@@ -1158,17 +2078,34 @@ def daily_for(user_id: int, use_cache: bool = True, curate: bool = False,
     Aufruf schnell: Cache, bei "Neuer Vorschlag" die Rangliste des Kurators,
     sonst mechanisch — und der Kurator wird im Hintergrund angestossen.
     """
+    # Zeitpunkt, an dem mit_sicht die Sicht geladen hat (siehe _cache_put).
+    beginn = sichtbarkeit.berechnungsbeginn()
     sprache = _sp(sprache)
     today = datetime.utcnow().strftime("%Y-%m-%d")
     key = _daily_key(user_id, today, sprache)
     sicht = sichtbarkeit.laden(user_id)
     if use_cache:
         cached = _cache_get(key)
+        # Noch nichts in dieser Sprache, aber heute schon eine Auswahl in der
+        # anderen: dieselben Titel (siehe _tagesauswahl_uebernehmen).
+        if cached is None and _tagesauswahl_uebernehmen(user_id, today, sprache, beginn):
+            cached = _cache_get(key)
         # Ist der Film des Tages fuer die Person inzwischen verborgen, gilt
         # der Zwischenspeicher als leer und es wird neu gerechnet.
         if cached and _auswahl_sichtbar(cached, sicht):
-            _curate_in_background(user_id, cached, sprache)
-            return cached
+            weg = dismissed_ids(user_id)
+            fod = (cached.get("film_of_day") or {}).get("movie_id")
+            if fod not in weg:
+                for feld in ("thematic", "exploration"):
+                    if isinstance(cached.get(feld), list):
+                        cached[feld] = [t for t in cached[feld] if t.get("movie_id") not in weg]
+                _curate_in_background(user_id, cached, sprache)
+                return cached
+            # Den Film des Tages ausgeblendet: wie "Neuer Vorschlag" der
+            # naechste aus der Rangliste des Kurators, sonst neu rechnen.
+            rotated = _rotate_curated(user_id, key, sprache)
+            if rotated:
+                return rotated
     elif not curate:
         rotated = _rotate_curated(user_id, key, sprache)
         if rotated:
@@ -1181,7 +2118,12 @@ def daily_for(user_id: int, use_cache: bool = True, curate: bool = False,
     # nicht; ob es da ist, prueft _curate_in_background bzw. der Kurator.
     if not anbieter.einbettung_verfuegbar():
         stale = _latest_stale_daily(user_id, sprache)
-        if stale and _auswahl_sichtbar(stale, sicht):
+        weg = dismissed_ids(user_id)
+        if (stale and _auswahl_sichtbar(stale, sicht)
+                and (stale.get("film_of_day") or {}).get("movie_id") not in weg):
+            for feld in ("thematic", "exploration"):
+                if isinstance(stale.get(feld), list):
+                    stale[feld] = [t for t in stale[feld] if t.get("movie_id") not in weg]
             return stale
 
     profile = build_profile(user_id)
@@ -1220,7 +2162,13 @@ def daily_for(user_id: int, use_cache: bool = True, curate: bool = False,
             "reason": _t("keine_kandidaten", sprache),
             "kuratiert": False,
         }
-        _cache_put(key, payload)
+        # Steht der Abgleich mit Jellyfin noch aus, ist alles verborgen und
+        # die leere Auswahl kein Ergebnis: nicht speichern, sonst stuende sie
+        # nach dem Abgleich noch den ganzen Tag da (sichtbarkeit.speichern
+        # verwirft zwar beim ersten Abgleich, ein paralleler Aufruf koennte
+        # aber danach noch schreiben).
+        if not sicht.ausstehend:
+            _cache_put(key, payload, beginn)
         return payload
 
     # Pick 4 diverse films (1 of day + 3 thematic). Film-of-day comes from
@@ -1240,6 +2188,11 @@ def daily_for(user_id: int, use_cache: bool = True, curate: bool = False,
         user_id, profile,
         exclude_ids={film_of_day["movie_id"]} | {t["movie_id"] for t in thematic},
         n=2, sprache=sprache))
+    # Hier ersetzt nicht der fruehere Teil (ein Ausreisser haette sonst eine
+    # andere Begruendung): ein spaeterer Teil faellt einfach weg.
+    exploration = [e for e in exploration
+                   if not [i for i in fruehere_teile(e["movie_id"], e.get("collection_ids"))
+                           if i not in profile["seen_ids"] and sicht.film(i)]]
 
     # Build mechanical reason immediately (fast, always present)
     reason = _mechanical_reason(profile, film_of_day, user_id, sprache)
@@ -1261,7 +2214,9 @@ def daily_for(user_id: int, use_cache: bool = True, curate: bool = False,
     if curate:
         payload = _apply_curator(user_id, profile, _hidden, recent_fod, payload,
                                  sprache)
-    _cache_put(key, payload)
+    _cache_put(key, payload, beginn)
+    # Neue Auswahl: die anderen Sprachen uebernehmen sie beim naechsten Aufruf.
+    _andere_tagesauswahl_verwerfen(user_id, today, sprache)
     if not curate:
         _curate_in_background(user_id, payload, sprache)
     return payload
@@ -1329,6 +2284,7 @@ def _rotate_curated(user_id: int, key: str,
                     sprache: Optional[str] = None) -> Optional[dict]:
     """"Neuer Vorschlag" bei kuratiertem Tag: naechster Titel der Rangliste,
     ohne neuen Modelllauf. ``None``, wenn nichts (mehr) da ist."""
+    beginn = sichtbarkeit.berechnungsbeginn()
     sprache = _sp(sprache)
     cached = _cache_get(key)
     # Verborgene Titel fallen hier aus Rangliste und Nebenreihen; der Film des
@@ -1346,6 +2302,11 @@ def _rotate_curated(user_id: int, key: str,
         film = next(iter(_hydrate([{"movie_id": mid, "score": 0.0}])), None)
         if not film:
             continue
+        # Auch eine aeltere Rangliste nicht an der Reihenfolge vorbei.
+        sicht = sichtbarkeit.laden(user_id)
+        if any(i not in profile["seen_ids"] and sicht.film(i)
+               for i in fruehere_teile(mid, film.get("collection_ids"))):
+            continue
         cached["film_of_day"] = film
         cached["reason"] = _mechanical_reason(profile, film, user_id, sprache)
         cached["llm_reason"] = entry.get("grund")
@@ -1353,7 +2314,9 @@ def _rotate_curated(user_id: int, key: str,
         cached["thematic"] = [t for t in cached.get("thematic", []) if t["movie_id"] != mid]
         cached["exploration"] = [e for e in cached.get("exploration", []) if e["movie_id"] != mid]
         cached.pop("stale", None)
-        _cache_put(key, cached)
+        _cache_put(key, cached, beginn)
+        # Die anderen Sprachen zeigen denselben neuen Film des Tages.
+        _rotation_spiegeln(user_id, _daily_key_teile(key)[0], sprache, cached)
         return cached
     return None
 
@@ -1373,6 +2336,10 @@ def _curate_in_background(user_id: int, payload: dict,
             return
     except Exception:
         return
+    # Uebernommene Auswahl: kuratiert wird in der Sprache, aus der sie stammt.
+    # Deren neue Auswahl verwirft dann diese hier, und der naechste Aufruf
+    # uebernimmt die kuratierte (siehe _tagesauswahl_uebernehmen).
+    sprache = _sp(payload.get("uebernommen_aus") or sprache)
     now = datetime.utcnow()
     bg_key = (user_id, sprache)
     with _bg_lock:
@@ -1420,7 +2387,11 @@ def _exploration_picks(user_id: int, profile: dict, exclude_ids: set[str],
 
     raw = search_by_text(query, k=40,
                          exclude_ids=sichtbarkeit.laden(user_id).verborgen())
-    hydrated = _hydrate(raw)
+    import kennenlernen
+    from inhaltsfilter import ohne_heikles
+    # Die Anfrage nennt "documentary" - genau hier kam im Test eine Doku ueber
+    # einen realen Missbrauchsfall als "Raus aus der Blase" heraus.
+    hydrated = ohne_heikles(kennenlernen.ohne_nogos(user_id, _hydrate(raw)))
 
     picked: list[dict] = []
     used_genres: set[str] = set()
@@ -1464,6 +2435,10 @@ def _exploration_picks(user_id: int, profile: dict, exclude_ids: set[str],
     return picked
 
 
+# Unter diesem Anteil der eigenen Titel gilt ein Genre als "selten".
+EXPLORE_SELTEN_ANTEIL = 0.10
+
+
 def _exploration_reason(profile: dict, film: dict,
                         sprache: Optional[str] = None) -> str:
     """Short hint why this film is 'out of bubble' for the user."""
@@ -1471,12 +2446,21 @@ def _exploration_reason(profile: dict, film: dict,
     # Ohne den Praefix "Raus aus der Blase": der steht schon als Reihentitel
     # darueber, und in der schmalen Karte frass die Wiederholung genau den
     # Platz, der dann fuer die eigentliche Begruendung fehlte.
-    top_genres = {g for g, _ in (profile.get("top_genres") or [])[:3]}
-    film_genres = [g for g in (film.get("genres") or []) if g not in top_genres]
+    # "steht sonst selten" nur, wenn das Genre wirklich selten ist: Anteil an
+    # den Titeln mit positivem Gewicht (user_profile, signal_belege). Bisher
+    # galt jedes Genre ausserhalb der drei staerksten als selten - im Test
+    # auch Komoedie bei 29 von 130 gesehenen Filmen.
+    belege = (profile.get("signal_belege") or {}).get("genre") or {}
+    gesamt = max(1, int(profile.get("beleg_titel_gesamt") or 0))
+    film_genres = [g for g in (film.get("genres") or []) if g]
     if film_genres:
-        return _t("explore_genre", sprache, genre=texte.genre(film_genres[0], sprache))
+        anteil = {g: belege.get(g, 0) / gesamt for g in film_genres}
+        seltenstes = min(film_genres, key=lambda g: anteil[g])
+        if anteil[seltenstes] < EXPLORE_SELTEN_ANTEIL:
+            return _t("explore_genre", sprache, genre=texte.genre(seltenstes, sprache))
     decade = _decade(film.get("year"))
-    if decade:
+    avg_year = profile.get("avg_year")
+    if decade and (not avg_year or abs((film.get("year") or avg_year) - avg_year) >= 15):
         return _t("explore_dekade", sprache, decade=decade)
     return _t("explore_sonst", sprache)
 
@@ -1489,6 +2473,8 @@ def explain_daily(user_id: int, sprache: Optional[str] = None) -> dict:
     (or skipped entirely). Updates the cached payload so subsequent calls return
     the LLM reason too. ``sprache``: Sprache der Begruendung (siehe daily_for).
     """
+    # Die Begruendung dauert Minuten; Beginn = Laden der Sicht (siehe _cache_put).
+    beginn = sichtbarkeit.berechnungsbeginn()
     sprache = _sp(sprache)
     today = datetime.utcnow().strftime("%Y-%m-%d")
     key = _daily_key(user_id, today, sprache)
@@ -1514,7 +2500,7 @@ def explain_daily(user_id: int, sprache: Optional[str] = None) -> dict:
                             sprache)
     if llm_text:
         cached["llm_reason"] = llm_text
-        _cache_put(key, cached)
+        _cache_put(key, cached, beginn)
     return {"ok": bool(llm_text), "llm_reason": llm_text}
 
 
@@ -1666,8 +2652,18 @@ def _beleg_quelle(belege: dict, art: str, name: str,
     return None, 0
 
 
+# Ein Anker braucht echte inhaltliche Naehe: mindestens zwei gemeinsame
+# Genres, oder eines, das die Haelfte aller Genres beider Titel ausmacht -
+# und hoechstens so viele Jahre Abstand. Im Test begruendete "Pulp Fiction"
+# eine Komoedie von 1935, nur weil beide ein Genre teilten.
+ANKER_MIN_GENRES = 2
+ANKER_MIN_ANTEIL = 0.5
+ANKER_MAX_JAHRE = 30
+
+
 def _best_anchor(profile: dict, film_genres: set[str],
-                 belege: Optional[dict] = None) -> tuple[Optional[str], bool, str]:
+                 belege: Optional[dict] = None,
+                 film_year: Optional[int] = None) -> tuple[Optional[str], bool, str]:
     """Waehlt aus Favoriten und zuletzt Gesehenem den Titel, der dem
     empfohlenen Film inhaltlich am naechsten liegt.
 
@@ -1691,30 +2687,61 @@ def _best_anchor(profile: dict, film_genres: set[str],
     def _quelle(name: Optional[str]) -> str:
         return "gesehen" if name in gesehene_namen else "bewertet"
 
+    def _nah(m: dict) -> int:
+        """Gemeinsame Genres, wenn der Titel als Anker taugt, sonst 0."""
+        genres = set(m.get("genres") or [])
+        geteilt = len(film_genres & genres)
+        alle = len(film_genres | genres)
+        if not geteilt or not alle:
+            return 0
+        if geteilt < ANKER_MIN_GENRES and geteilt / alle < ANKER_MIN_ANTEIL:
+            return 0
+        jahr = m.get("year")
+        if film_year and jahr and abs(film_year - jahr) > ANKER_MAX_JAHRE:
+            return 0
+        return geteilt
+
     best_name, best_overlap = None, 0
     # Favoriten zaehlen staerker als blosses "zuletzt gesehen".
     for weight, pool in ((2, favs_meta), (1, recent_meta)):
         for m in pool:
-            overlap = len(film_genres & set(m.get("genres") or [])) * weight
+            overlap = _nah(m) * weight
             if overlap > best_overlap:
                 best_overlap, best_name = overlap, m.get("name")
 
     if best_name:
         return best_name, True, _quelle(best_name)
-
-    # Kein Genre-Treffer: Favorit als schwacher Anker, sonst gar keiner.
-    if favs_meta:
-        name = favs_meta[0].get("name")
-        return name, False, _quelle(name)
-    fallback = profile.get("favorite_movies") or []
-    if fallback:
-        return fallback[0], False, _quelle(fallback[0])
+    # Kein naher Titel: kein Anker. Bis 1.2.0 stand hier ein Favorit als
+    # "schwacher Anker" ("erinnert an Pulp Fiction") - ohne jeden Bezug.
     return None, False, ""
 
 
 def _mechanical_reason(profile: dict, film: dict,
                        user_id: Optional[int] = None,
-                       sprache: Optional[str] = None) -> str:
+                       sprache: Optional[str] = None,
+                       item_id: Optional[str] = None) -> str:
+    """Begruendung (siehe _mechanical_reason_basis). Hat die Person den Titel
+    selbst in Seerr angefragt und noch nicht gesehen, steht das vorn:
+    "Den hast du vor 3 Tagen angefragt - jetzt ist er da." (seerr.py)
+
+    ``item_id``: fuer Aufrufer, deren ``film`` keine ID traegt (Detailseiten;
+    eine ID im Dict wuerde dort die Wahl der Formulierung aendern)."""
+    text = _mechanical_reason_basis(profile, film, user_id, sprache)
+    fid = item_id or film.get("movie_id") or film.get("id")
+    if user_id is None or not fid or fid in (profile.get("seen_ids") or ()):
+        return text
+    try:
+        import seerr
+        satz = seerr.grund_satz(user_id, fid, _sp(sprache))
+    except Exception as e:
+        log.warning("Seerr-Anfragen nicht verfuegbar: %s", e)
+        satz = None
+    return f"{satz} {text}" if satz else text
+
+
+def _mechanical_reason_basis(profile: dict, film: dict,
+                             user_id: Optional[int] = None,
+                             sprache: Optional[str] = None) -> str:
     """Varied, individual reason derived from overlap between profile and film.
 
     Strategy:
@@ -1764,7 +2791,11 @@ def _mechanical_reason(profile: dict, film: dict,
     noun_acc = _t("n_acc_" + art, sprache)
 
     user_genres = {g for g, _ in profile.get("top_genres") or []}
-    film_genres = [g for g in (film.get("genres") or [])]
+    # Nur die Hauptgenres, die auch auf der Karte stehen (die ersten
+    # REASON_HAUPTGENRES). Im Nachtest hiess es bei Herbie "Abenteuer — dein
+    # meistgesehenes Genre", auf der Karte stand Komoedie, Familie: Abenteuer
+    # war das dritte von fuenf Genres.
+    film_genres = [g for g in (film.get("genres") or [])][:REASON_HAUPTGENRES]
     genre_overlap = [g for g in film_genres if g in user_genres]
 
     user_dirs = {d for d, _ in profile.get("top_directors") or []}
@@ -1830,7 +2861,7 @@ def _mechanical_reason(profile: dict, film: dict,
                         else "merkliste")
         candidates.append(_wahl(
             rng, f"reihe_{quelle_reihe}_{'mehrere' if mehrere else 'eine'}",
-            sprache, col=col))
+            sprache, col=texte.reihe(col)))
 
     # 1b) TMDB-Schwarm — nennt echte Titel aus der eigenen Historie, ueber die
     #     der Film gefunden wurde. Staerkstes Signal zuerst (Favoriten vor
@@ -1919,8 +2950,9 @@ def _mechanical_reason(profile: dict, film: dict,
     # Empfehlung, quer durch alle Genres. Jetzt wird der Anker gewaehlt, der
     # inhaltlich am naechsten liegt; findet sich keiner, entfaellt der Satz.
     if not film_dirs and not film_cols and not because:
-        anchor, shared, anchor_quelle = _best_anchor(profile, set(film_genres),
-                                                    belege)
+        # Der Anker vergleicht alle Genres (keine Aussage ueber ein Genre).
+        anchor, shared, anchor_quelle = _best_anchor(profile, set(film.get("genres") or []),
+                                                    belege, film.get("year"))
         if anchor:
             # "das du schon kennst" nur, wenn der Anker wirklich abgespielt
             # wurde — ein Herz ohne Abspielen ist kein Gesehen.
@@ -2149,25 +3181,181 @@ def _llm_justify(profile: dict, film_of_day: dict, thematic: list[dict],
 # Similar-to (with collection bias)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Aehnliche Filme: eigene Prozentskala Film-zu-Film (Testbericht)
+# ---------------------------------------------------------------------------
+# Die rohe Kosinus-Aehnlichkeit zwischen zwei Filmen lag bei allen Nachbarn
+# dicht beieinander (67-68 %) und taugte nicht als Zahl; sortiert wurde nur
+# nach ihr. Jetzt zaehlen drei Dinge, die man nachvollziehen kann:
+#   * Inhalt (Vektor): Abstand zum Median DIESES Films ueber alle Filme, in
+#     AEHNLICH_BREITE Skalenbreiten der Stimmungssuche bis 100 %. Gemessen am
+#     24.11.2026 mit bge-m3 an 15 Filmen: Median 0,53-0,61, die acht naechsten
+#     Nachbarn 0,07-0,13 darueber, Fortsetzungen 0,2-0,3 darueber. Der Median
+#     je Film gleicht aus, dass manche Filme zu allem etwas aehnlicher sind.
+#   * Genres: Anteil gemeinsamer Genres (Jaccard).
+#   * Menschen und Reihe: dieselbe Reihe 1, dieselbe Regie 0,7, mindestens
+#     zwei gemeinsame Hauptrollen 0,4.
+# Prozent = 60 % Inhalt + 25 % Genres + 15 % Menschen/Reihe, sortiert wird
+# danach. Ein typischer Nachbar landet um 40 %, ein Teil derselben Reihe nahe 100.
+AEHNLICH_BREITE = 2.0
+AEHNLICH_GEWICHTE = (0.60, 0.25, 0.15)
+AEHNLICH_HAUPTROLLEN = 5
+# Untergrenze (Nachtest 03.12.2026): bei Top Gun standen nur "Entfernt
+# aehnlich"-Titel da (Titanic, Up in the Air, Fight Club). Unter der Grenze
+# der mittleren Stufe (frontend lib/stufen.js: ab 34 "Aehnlich") zeigt die
+# Liste lieber weniger oder nichts.
+AEHNLICH_MIN = 34
+
+
+def _aehnlich_prozent(basis: dict, it: dict, cos: float, median: float) -> int:
+    s = skala()
+    breite = max(1e-6, AEHNLICH_BREITE * (s["mood_ceil"] - s["mood_floor"]))
+    inhalt = max(0.0, min(1.0, (cos - median) / breite))
+    g1 = {str(g).lower() for g in basis.get("genres") or []}
+    g2 = {str(g).lower() for g in it.get("genres") or []}
+    genres = len(g1 & g2) / len(g1 | g2) if (g1 | g2) else 0.0
+    if set(basis.get("collection_ids") or []) & set(it.get("collection_ids") or []):
+        menschen = 1.0
+    elif set(basis.get("directors") or []) & set(it.get("directors") or []):
+        menschen = 0.7
+    elif len(set((basis.get("actors") or [])[:AEHNLICH_HAUPTROLLEN])
+             & set((it.get("actors") or [])[:AEHNLICH_HAUPTROLLEN])) >= 2:
+        menschen = 0.4
+    else:
+        menschen = 0.0
+    a, b, c = AEHNLICH_GEWICHTE
+    return int(round(100 * (a * inhalt + b * genres + c * menschen)))
+
+
 @sichtbarkeit.mit_sicht
 def similar_to(user_id: int, movie_id: str, k: int = 12) -> dict:
-    """Vector search with collection boost. Prefers unseen movies."""
+    """Aehnliche Filme mit eigener Prozentskala (siehe AEHNLICH_*), bevorzugt
+    ungesehene. Nur Filme: die Liste steht unter "Aehnliche Filme" und
+    verlinkt auf Filmseiten."""
     profile = build_profile(user_id)
     seen = profile["seen_ids"]
     sicht = sichtbarkeit.laden(user_id)
 
     base = _load_movie(movie_id)
-    # Ein verborgener Ausgangsfilm verhaelt sich wie ein unbekannter: auch
-    # seine Nachbarn verrieten, worum es in ihm geht.
     if not base or not sicht.film(movie_id):
         return {"movie_id": movie_id, "similar": [], "unseen_only": []}
+
+    from embeddings import titel_aehnlichkeiten
+    sims = titel_aehnlichkeiten(movie_id)
+    if not sims:
+        # Ohne gespeicherten Vektor (noch nicht eingebettet): die alte Suche.
+        return _similar_to_alt(user_id, movie_id, k, profile, sicht, base)
+
+    with get_session() as s:
+        film_ids = set(s.exec(select(Movie.id)).all())
+    verborgen = sicht.verborgen()
+    filmwerte = {i: c for i, c in sims.items() if i in film_ids}
+    werte = sorted(filmwerte.values())
+    median = werte[len(werte) // 2] if werte else 0.0
+    _hidden = dismissed_ids(user_id)
+    fenster = max(k * 4, 40)
+
+    def kandidaten(ohne: set[str]) -> list[dict]:
+        beste = sorted(((c, i) for i, c in filmwerte.items() if i not in ohne),
+                       reverse=True)[:fenster]
+        return sicht.filtern(_hydrate([{"movie_id": i, "score": round(c, 3)} for c, i in beste]))
+
+    basis = _hydrate([{"movie_id": movie_id, "score": 1.0}])[0]
+
+    def bewerten(items: list[dict]) -> list[dict]:
+        for it in items:
+            it["aehnlich"] = _aehnlich_prozent(basis, it, it["score"], median)
+            if set(basis.get("collection_ids") or []) & set(it.get("collection_ids") or []):
+                it["collection_boost"] = True
+        items = [it for it in items if it["aehnlich"] >= AEHNLICH_MIN]
+        items.sort(key=lambda it: (it["aehnlich"], it["score"]), reverse=True)
+        return items
+
+    alle = bewerten(kandidaten(set(verborgen)))
+    unseen = bewerten(kandidaten(set(verborgen) | seen | _hidden))
+    diverse = _pick_diverse(unseen, n=k) if len(unseen) >= k else unseen
+    diverse.sort(key=lambda it: (it["aehnlich"], it["score"]), reverse=True)
+    _passung_setzen(user_id, (*alle[:k], *diverse))
+    return {
+        "movie_id": movie_id,
+        "base_name": base.name,
+        "similar": alle[:k],
+        "unseen_only": diverse,
+    }
+
+
+def mit_passung(user_id: int, daily: dict) -> dict:
+    """Tagesauswahl mit Passung (0-100) am Film des Tages und an den
+    Vorschlaegen, fuer die Pille auf der Startseite.
+
+    Beim Ausliefern statt beim Bauen: so gilt auch fuer einen Stand aus dem
+    Zwischenspeicher das aktuelle Profil, und gespeichert wird nichts davon.
+    Flache Kopien, damit der Zwischenspeicher unveraendert bleibt. Wo die
+    Aehnlichkeit fehlt (Profil oder Vektor noch nicht da), bleibt das Feld
+    weg — lieber keine Zahl als eine erfundene."""
+    if not isinstance(daily, dict):
+        return daily
+    out = dict(daily)
+    fod = daily.get("film_of_day")
+    out["film_of_day"] = dict(fod) if isinstance(fod, dict) else fod
+    out["thematic"] = [dict(x) for x in (daily.get("thematic") or []) if isinstance(x, dict)]
+    out["exploration"] = [dict(x) for x in (daily.get("exploration") or []) if isinstance(x, dict)]
+    items = [x for x in (out["film_of_day"], *out["thematic"], *out["exploration"])
+             if isinstance(x, dict) and x.get("movie_id")]
+    # Auch schon gespeicherte KI-Saetze ohne Listennamen ("(Herz-Liste)"),
+    # siehe texte.begruendung_saeubern — sonst stuenden sie bis zum naechsten
+    # Tageslauf weiter da.
+    if out.get("llm_reason"):
+        out["llm_reason"] = texte.begruendung_saeubern(out["llm_reason"]) or None
+    for x in items:
+        x.pop("match_score", None)
+        for feld in ("curator_reason", "exploration_reason"):
+            if x.get(feld):
+                x[feld] = texte.begruendung_saeubern(x[feld]) or None
+    if items:
+        _passung_setzen(user_id, items)
+    return out
+
+
+def woche_mit_passung(user_id: int, woche: dict) -> dict:
+    """Serie der Woche mit echter Passung (siehe mit_passung); ohne
+    Aehnlichkeit None statt der frueheren festen 50."""
+    if not isinstance(woche, dict):
+        return woche
+    out = dict(woche)
+    serie = woche.get("series")
+    out["match_score"] = None
+    if isinstance(serie, dict) and serie.get("movie_id"):
+        probe = {"movie_id": serie["movie_id"]}
+        _passung_setzen(user_id, [probe])
+        out["match_score"] = probe.get("match_score")
+    return out
+
+
+def _passung_setzen(user_id: int, items) -> None:
+    try:
+        from embeddings import profile_all_similarities, passung_prozent
+        sims = profile_all_similarities(user_id)
+    except Exception:
+        sims = {}
+    for it in items:
+        sim = sims.get(it["movie_id"])
+        if sim is not None:
+            it["match_score"] = passung_prozent(sim)
+
+
+def _similar_to_alt(user_id: int, movie_id: str, k: int, profile: dict, sicht, base) -> dict:
+    """Rueckfall ohne gespeicherten Vektor des Ausgangsfilms: Vektorsuche mit
+    seinem Text, Reihen-Bonus, keine eigene Prozentzahl. Der verborgene
+    Ausgangsfilm ist schon in similar_to abgefangen."""
+    seen = profile["seen_ids"]
 
     base_collections = set(
         c for c in (base.collection_ids or "").split(",") if c)
 
     # Pull generous candidate set, then re-rank with collection bonus
     raw = search_similar(movie_id, k=max(k * 3, 30), exclude_ids=sicht.verborgen())
-    hydrated = sicht.filtern(_hydrate(raw))
+    hydrated = [it for it in sicht.filtern(_hydrate(raw)) if it.get("media_type") == "movie"]
 
     # Apply collection boost for unseen movies
     for it in hydrated:
@@ -2179,9 +3367,32 @@ def similar_to(user_id: int, movie_id: str, k: int = 12) -> dict:
     hydrated.sort(key=lambda x: x["score"], reverse=True)
 
     _hidden = dismissed_ids(user_id)
-    unseen = [it for it in hydrated
-              if it["movie_id"] not in seen and it["movie_id"] not in _hidden]
+    # Ungesehene aus einer eigenen Suche, die Gesehenes und Ausgeblendetes
+    # gar nicht erst holt. Vorher kamen sie aus denselben 30 Treffern - bei
+    # 130 gesehenen Filmen waren die echten Nachbarn fast alle schon gesehen,
+    # und uebrig blieben Reste ("Verschwoerung" -> Doctor Strange, Spy).
+    raw_neu = search_similar(movie_id, k=max(k * 3, 30),
+                             exclude_ids=sicht.verborgen() | seen | _hidden)
+    unseen = [it for it in sicht.filtern(_hydrate(raw_neu)) if it.get("media_type") == "movie"]
+    for it in unseen:
+        cols = set(it.get("collection_ids") or [])
+        if cols & base_collections:
+            it["score"] = round(min(1.0, it["score"] * (1 + COLLECTION_BOOST)), 3)
+            it["collection_boost"] = True
+    unseen.sort(key=lambda x: x["score"], reverse=True)
     diverse = _pick_diverse(unseen, n=k) if len(unseen) >= k else unseen
+    # Die Rohaehnlichkeit Film-zu-Film liegt bei allen Titeln dicht beieinander
+    # (im Test 67-68 %) und taugt nicht als Prozentzahl. Angezeigt wird die
+    # Passung zum eigenen Profil, wie auf allen anderen Karten.
+    try:
+        from embeddings import profile_all_similarities, passung_prozent
+        sims = profile_all_similarities(user_id)
+    except Exception:
+        sims = {}
+    for it in (*hydrated, *diverse):
+        sim = sims.get(it["movie_id"])
+        if sim is not None:
+            it["match_score"] = passung_prozent(sim)
 
     return {
         "movie_id": movie_id,
@@ -2237,6 +3448,176 @@ def _mood_reihenfolge(items: list[dict], n: int) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Woerter aus der Anfrage in Titel und Handlung (Testbericht: "Bankraub")
+# ---------------------------------------------------------------------------
+# Das Einbettungsmodell sieht die Anfrage als Ganzes. Ein seltenes Sachwort
+# ("Bankraub", "U-Boot", "Zeitreise") geht darin oft unter, obwohl es in der
+# Handlung woertlich steht. Deshalb zusaetzlich zur Vektorsuche:
+#   * Inhaltswoerter: Woerter der Anfrage ab vier Buchstaben, die kein
+#     Fuellwort, kein Genre-Wort und kein allgemeines Wort sind.
+#   * Selten muss es sein: steht ein Wort in mehr als INHALT_HAEUFIG der
+#     Titel ("spannend", "Geschichte"), sagt es nichts und zaehlt nicht
+#     (mindestens INHALT_HAEUFIG_MIN Titel sind immer erlaubt).
+#   * Zusammengesetzte Woerter auch in Teilen ("Bankraub" -> "Raub", "Bank"),
+#     schwaecher gewichtet - deutsche Handlungstexte sagen selten genau das
+#     Wort aus der Anfrage.
+#   * Bonus auf den Rohwert in Skalenbreiten wie beim Genre-Wort: ein
+#     Volltreffer hebt um INHALT_BONUS Skalenbreiten, ein Teiltreffer um
+#     INHALT_TEIL davon.
+#   * Titel mit Volltreffer ausserhalb des Suchfensters werden dazugeholt
+#     (mit ihrer echten Aehnlichkeit, embeddings.text_scores).
+INHALT_MIN_LAENGE = 4
+INHALT_HAEUFIG = 0.04
+# Kleine Bibliotheken: so viele Titel darf ein Begriff immer treffen (bei
+# 60 Titeln waeren 4 % nur zwei).
+INHALT_HAEUFIG_MIN = 3
+INHALT_BONUS = 0.5
+INHALT_TEIL = 0.6
+INHALT_NACHHOLEN = 30
+_INHALT_ALLGEMEIN = frozenset({
+    "film", "filme", "filmen", "films", "movie", "movies", "serie", "serien", "series", "show",
+    "shows", "folge", "folgen", "episode", "episoden", "staffel", "titel", "geschichte", "story",
+    "stories", "etwas", "irgendwas", "jemand", "leute", "menschen", "people", "welt", "world",
+    "zeit", "time", "leben", "life", "heute", "today", "abend", "evening",
+})
+_INHALT_ENDUNGEN = ("ern", "en", "er", "es", "e", "n", "s")
+_katalog_speicher: tuple[float, list[tuple[str, str, str]]] | None = None
+_KATALOG_FRIST_S = 300.0
+
+
+def _katalog_texte() -> list[tuple[str, str, str]]:
+    """(id, "movie"/"series", "titel\\nhandlung\\ntagline" klein) aller Titel,
+    fuenf Minuten zwischengespeichert - die Liste waechst nur beim Abgleich."""
+    global _katalog_speicher
+    import time
+    jetzt = time.monotonic()
+    sp = _katalog_speicher
+    if sp is not None and jetzt - sp[0] < _KATALOG_FRIST_S:
+        return sp[1]
+    from database import Series
+    with get_session() as s:
+        liste = [(m.id, "movie", f"{m.name}\n{m.overview or ''}\n{m.tagline or ''}".lower())
+                 for m in s.exec(select(Movie)).all()]
+        liste += [(x.id, "series", f"{x.name}\n{x.overview or ''}\n{x.tagline or ''}".lower())
+                  for x in s.exec(select(Series)).all()]
+    _katalog_speicher = (jetzt, liste)
+    return liste
+
+
+def _katalog_verwerfen() -> None:
+    global _katalog_speicher
+    _katalog_speicher = None
+
+
+def _wortanfang(begriff: str) -> re.Pattern:
+    return re.compile(r"(?<![\wäöüß])" + re.escape(begriff))
+
+
+def _stamm(wort: str) -> str:
+    for e in _INHALT_ENDUNGEN:
+        if wort.endswith(e) and len(wort) - len(e) >= INHALT_MIN_LAENGE:
+            return wort[:-len(e)]
+    return wort
+
+
+def inhaltswoerter(text: Optional[str]) -> list[str]:
+    """Die Inhaltswoerter einer Anfrage (klein, ohne Doppelte)."""
+    from embeddings import _DE_STOPWORDS, _EN_STOPWORDS
+    out: list[str] = []
+    for w in _WORT.findall((text or "").lower()):
+        if (len(w) < INHALT_MIN_LAENGE or w.isdigit() or w in _OHNE_INHALT
+                or w in _DE_STOPWORDS or w in _EN_STOPWORDS or w in _INHALT_ALLGEMEIN
+                or genres_aus_text(w) or w in out):
+            continue
+        out.append(w)
+    return out
+
+
+def _begriffe(wort: str, katalog: list[tuple[str, str, str]]) -> list[tuple[re.Pattern, float]]:
+    """Suchbegriffe zu einem Inhaltswort: das Wort (Stamm) voll gewichtet,
+    bei Zusammensetzungen die Teile schwaecher. Nur seltene Begriffe."""
+    n = max(1, len(katalog))
+
+    def selten(begriff: str) -> Optional[re.Pattern]:
+        muster = _wortanfang(begriff)
+        df = sum(1 for _i, _t, text in katalog if muster.search(text))
+        return muster if 0 < df <= max(INHALT_HAEUFIG_MIN, INHALT_HAEUFIG * n) else None
+
+    out: list[tuple[re.Pattern, float]] = []
+    voll = selten(_stamm(wort))
+    if voll:
+        out.append((voll, 1.0))
+    # Teile: jede Trennstelle, an der beide Seiten mindestens vier Buchstaben
+    # haben; genommen wird ein Teil nur, wenn er selbst selten vorkommt.
+    if len(wort) >= 2 * INHALT_MIN_LAENGE:
+        gesehen = set()
+        for i in range(INHALT_MIN_LAENGE, len(wort) - INHALT_MIN_LAENGE + 1):
+            for teil in (wort[:i], _stamm(wort[i:])):
+                if teil in gesehen or teil in _INHALT_ALLGEMEIN or genres_aus_text(teil):
+                    continue
+                gesehen.add(teil)
+                m = selten(teil)
+                if m:
+                    out.append((m, INHALT_TEIL))
+    return out
+
+
+def _inhalt_vorbereiten(suchtext: str) -> list[list[tuple[re.Pattern, float]]]:
+    katalog = _katalog_texte()
+    return [b for b in (_begriffe(w, katalog) for w in inhaltswoerter(suchtext)) if b]
+
+
+def _inhalt_anteil(text: str, begriffe: list[list[tuple[re.Pattern, float]]]) -> float:
+    """0..1: wie viel der Anfrage woertlich im Text steht (je Wort der beste
+    Begriff, ueber die Woerter summiert, hoechstens 1)."""
+    summe = 0.0
+    for je_wort in begriffe:
+        summe += max((g for m, g in je_wort if m.search(text)), default=0.0)
+    return min(1.0, summe)
+
+
+def _inhalt_nachholen(begriffe, vorhanden: set[str], media_type: Optional[str],
+                      verborgen) -> list[str]:
+    """IDs mit Volltreffer, die nicht im Suchfenster lagen."""
+    if not begriffe:
+        return []
+    voll = [[(m, g) for m, g in je if g >= 1.0] for je in begriffe]
+    voll = [je for je in voll if je]
+    if not voll:
+        return []
+    weg = set(verborgen or ()) | vorhanden
+    out = []
+    for i, typ, text in _katalog_texte():
+        if i in weg or (media_type in ("movie", "series") and typ != media_type):
+            continue
+        if _inhalt_anteil(text, voll) > 0:
+            out.append(i)
+            if len(out) >= INHALT_NACHHOLEN:
+                break
+    return out
+
+
+def _inhalt_gewichten(items: list[dict], begriffe) -> None:
+    """Erhoeht ``wert`` und ``rang`` (siehe _genre_gewichten) um den
+    Inhaltsbonus; ``inhalt_treffer`` = Anteil 0..1."""
+    if not begriffe:
+        return
+    texte_nach_id = {i: text for i, _t, text in _katalog_texte()}
+    s = skala()
+    breite = max(0.0, s["mood_ceil"] - s["mood_floor"])
+    for it in items:
+        text = texte_nach_id.get(it["movie_id"])
+        if text is None:   # Folge o. Ae.: Titel und Handlung aus dem Eintrag
+            text = f"{it.get('name') or ''}\n{it.get('overview') or ''}".lower()
+        anteil = _inhalt_anteil(text, begriffe)
+        it["inhalt_treffer"] = round(anteil, 2)
+        if anteil:
+            bonus = INHALT_BONUS * breite * anteil
+            it["wert"] = it.get("wert", it.get("score") or 0) + bonus
+            it["rang"] = it.get("rang", it.get("score") or 0) + bonus
+
+
 @sichtbarkeit.mit_sicht
 def by_mood(user_id: int, mood: str, k: int = 12,
             media_type: str | None = None,
@@ -2263,22 +3644,63 @@ def by_mood(user_id: int, mood: str, k: int = 12,
     # Bibliothek zulaessig, und davon geht das Gesehene noch ab — aus 36
     # geholten Kandidaten blieben gemessen drei Vorschlaege.
     gefragt = genres_aus_text(mood)
+    verneint = genres_verneint(mood)
+    # No-Go-Genres aus dem Kennenlernen wirken wie "kein ..." in der Anfrage -
+    # ausser die Person fragt gerade ausdruecklich nach dem Genre.
+    import kennenlernen
+    verneint = verneint | (kennenlernen.nogos(user_id) - gefragt)
     # Auch bei einem Genre-Wort braucht es das grosse Fenster: die passenden
     # Titel liegen dann oft weiter hinten (Interstellar erst auf Platz 7).
-    fenster = (max(k * 3, 30) if max_age is None and not gefragt
+    # Ebenso bei einem ausgeschlossenen Genre, das die Liste ausduennt.
+    fenster = (max(k * 3, 30) if max_age is None and not gefragt and not verneint
                else max(k * 12, 120))
     # Verborgene Titel (und bei Suchen mit Folgen deren Folgen) schon in der
     # Suche ueberspringen, damit das Fenster gleich gross bleibt.
     sicht = sichtbarkeit.laden(user_id)
-    raw = search_by_text(normalize_user_query(mood), k=fenster,
-                         media_type=media_type,
-                         exclude_ids=sicht.verborgen(folgen=media_type in ("any", "episode")))
+    # Das Fenster waechst um die Zahl gesehener Titel (wie bei der
+    # Tagesauswahl): im Fenster von 36 Treffern standen sonst vor allem
+    # gesehene, und "spannender Film ueber einen Bankraub" fand Ocean's 8
+    # nicht. Gesehenes bleibt im Fenster - fuer den Rueckfall weiter unten
+    # ("kandidaten = unseen or hydrated").
+    fenster += len(seen)
+    # Ausgeschlossenes ("aber kein Krimi") vor der Suche heraus: das
+    # Einbettungsmodell versteht kein "nicht" (ohne_verneintes). Bleibt danach
+    # nichts Suchbares ("bitte nichts Lustiges"), entscheidet der Geschmack.
+    suchtext = ohne_verneintes(mood)
+    nach_profil = suchtext != mood and not hat_inhalt(suchtext)
+    verborgen = sicht.verborgen(folgen=media_type in ("any", "episode"))
+    begriffe: list = []
+    if nach_profil:
+        raw = _nach_geschmack(user_id, fenster, media_type, verborgen)
+    else:
+        anfrage = normalize_user_query(suchtext)
+        raw = search_by_text(anfrage, k=fenster,
+                             media_type=media_type, exclude_ids=verborgen)
+        # Woerter der Anfrage, die woertlich in Titel/Handlung stehen
+        # (Testbericht: "Bankraub" fand Ocean's 8 nicht). Titel mit so einem
+        # Treffer kommen auch von ausserhalb des Fensters dazu.
+        try:
+            begriffe = _inhalt_vorbereiten(suchtext)
+            if media_type != "episode":
+                dazu = _inhalt_nachholen(begriffe, {r["movie_id"] for r in raw},
+                                         media_type, verborgen)
+                if dazu:
+                    from embeddings import text_scores
+                    werte = text_scores(anfrage, dazu)
+                    raw = raw + [{"movie_id": i, "score": w} for i, w in werte.items()]
+        except Exception as e:
+            log.warning("Inhaltswoerter der Stimmungssuche: %s", e)
+            begriffe = []
     hydrated = sicht.filtern(_hydrate(raw))
 
     # Altersfilter zuerst, damit auch der Rueckfall auf gesehene Titel weiter
     # unten nichts wieder hereinlaesst, was gerade aussortiert wurde.
     if max_age is not None:
         hydrated = [it for it in hydrated if _erlaubt_bis_alter(it, max_age)]
+    hydrated = ohne_genres(hydrated, verneint)
+    # Dokus ueber reale Verbrechen nur, wenn jemand nach Dokus fragt.
+    from inhaltsfilter import ohne_heikles, doku_gefragt
+    hydrated = ohne_heikles(hydrated, erlaubt=bool(gefragt & _DOKU_GENRES) or doku_gefragt(mood))
 
     _hidden = dismissed_ids(user_id)
     unseen = [it for it in hydrated
@@ -2287,9 +3709,62 @@ def by_mood(user_id: int, mood: str, k: int = 12,
     # noch eine bessere Antwort als eine leere Liste.
     kandidaten = unseen or hydrated
     _genre_gewichten(kandidaten, gefragt)
-    # Erst die Schwelle, dann Reihenfolge und Anzahl: sonst belegten
-    # Genre-Treffer unter der Schwelle Plaetze und fielen danach heraus.
-    ergebnisse = _mood_reihenfolge(_scale_mood_scores(kandidaten), k)
+    _inhalt_gewichten(kandidaten, begriffe)
+    ungefaehr = False
+    if nach_profil:
+        # Die Prozentzahl der Stimmungssuche misst die Naehe zur Anfrage -
+        # die gibt es hier nicht. Also keine Zahl, nur die Reihenfolge.
+        ergebnisse = _mood_reihenfolge(kandidaten, k)
+        for it in ergebnisse:
+            it["relevanz"] = None
+    else:
+        # Erst die Schwelle, dann Reihenfolge und Anzahl: sonst belegten
+        # Genre-Treffer unter der Schwelle Plaetze und fielen danach heraus.
+        ergebnisse = _mood_reihenfolge(_scale_mood_scores(kandidaten), k)
+        if not ergebnisse and kandidaten:
+            # Nichts ueber der Schwelle: statt einer leeren Liste die
+            # naechsten Treffer, ehrlich als ungefaehr gekennzeichnet und ohne
+            # Prozentzahl (wie bei "Gemeinsam schauen"). Mit Genre-Wort die
+            # Titel dieses Genres, sofern es welche gibt.
+            pool = [it for it in kandidaten if it.get("genre_treffer")] if gefragt else []
+            if not pool:
+                pool = sorted(kandidaten, key=lambda it: it.get("wert", it.get("score") or 0),
+                              reverse=True)[:MOOD_RUECKFALL]
+            ergebnisse = _mood_reihenfolge(pool, k)
+            for it in ergebnisse:
+                it["relevanz"] = None
+            ungefaehr = bool(ergebnisse)
+    # Lag Passendes ueber der Schwelle, das die Person schon gesehen hat? Dann
+    # sagt der Hinweis das, statt nur "nichts trifft genau" (wie "kennt schon
+    # jemand" bei Gemeinsam schauen). Vorschlaege bleiben die ungesehenen.
+    schon_gesehen = False
+    if ungefaehr and kandidaten is unseen:
+        gesehen = [dict(it) for it in hydrated
+                   if it["movie_id"] in seen and it["movie_id"] not in _hidden]
+        _genre_gewichten(gesehen, gefragt)
+        _inhalt_gewichten(gesehen, begriffe)
+        schon_gesehen = bool(_scale_mood_scores(gesehen))
+
+    # Starke Treffer, die die Person schon kennt (Nachtest 03.12.2026: "Keiner
+    # der vier Ocean's-Filme ist dabei" - drei davon hatte sie gesehen, und
+    # die Suche zeigt nur Ungesehenes). Die Oberflaeche nennt sie unter den
+    # Vorschlaegen als "Kennst du schon". Nur mit dem gefragten Genre und ab
+    # MOOD_BEKANNT_AB: sonst stand auf "gruseliger Horrorfilm" The Dark Knight.
+    bekannt: list[dict] = []
+    if ergebnisse and not nach_profil and kandidaten is unseen:
+        ges = [dict(it) for it in hydrated
+               if it["movie_id"] in seen and it["movie_id"] not in _hidden
+               and it.get("media_type") in ("movie", "series")]
+        _genre_gewichten(ges, gefragt)
+        _inhalt_gewichten(ges, begriffe)
+        # Sagt der Hinweis schon "Was genau dazu passt, hast du schon
+        # gesehen", reicht jeder Treffer ueber der Schwelle der Suche.
+        ab = 0 if ungefaehr else MOOD_BEKANNT_AB
+        stark = [it for it in _scale_mood_scores(ges)
+                 if it["relevanz"] >= ab and (not gefragt or it.get("genre_treffer"))]
+        stark.sort(key=lambda it: it.get("rang", it.get("score") or 0), reverse=True)
+        bekannt = [{"movie_id": it["movie_id"], "name": it["name"], "year": it.get("year"),
+                    "media_type": it.get("media_type")} for it in stark[:MOOD_BEKANNT_MAX]]
 
     hinweis = ""
     if not ergebnisse:
@@ -2297,6 +3772,10 @@ def by_mood(user_id: int, mood: str, k: int = 12,
             hinweis = _t("hinweis_alter", sprache)
         else:
             hinweis = _t("hinweis_treffer", sprache)
+    elif nach_profil:
+        hinweis = _t("hinweis_profil", sprache)
+    elif ungefaehr:
+        hinweis = _t("hinweis_gesehen_ungefaehr" if schon_gesehen else "hinweis_ungefaehr", sprache)
 
     return {
         "mood": mood,
@@ -2304,7 +3783,33 @@ def by_mood(user_id: int, mood: str, k: int = 12,
         "genres": sorted(gefragt),
         "results": ergebnisse,
         "hinweis": hinweis,
+        # Woran die Liste gemessen ist: "ungefaehr" = naechste Treffer unter
+        # der Schwelle, "nach_profil" = nur Geschmack (nichts Suchbares uebrig).
+        "ungefaehr": ungefaehr,
+        "nach_profil": nach_profil,
+        "bekannt": bekannt,
     }
+
+
+def _nach_geschmack(user_id: int, n: int, media_type: Optional[str],
+                    verborgen: set) -> list[dict]:
+    """Die ``n`` Titel, die am besten zum Geschmack passen - als Ersatz fuer
+    eine Vektorsuche, wenn die Anfrage nur ausschliesst ("bitte nichts
+    Lustiges"). Gleiche Form wie search_by_text (movie_id, score). Folgen
+    nie: ohne Suchwort gibt es keinen Grund fuer eine einzelne Folge."""
+    from embeddings import profile_all_similarities
+    try:
+        sims = profile_all_similarities(user_id)
+    except Exception as e:
+        log.warning("Passungswerte fuer die Stimmungssuche nicht verfuegbar: %s", e)
+        return []
+    from database import Series
+    with get_session() as s:
+        filme = set() if media_type == "series" else set(s.exec(select(Movie.id)).all())
+        serien = set() if media_type == "movie" else set(s.exec(select(Series.id)).all())
+    erlaubt = (filme | serien) - set(verborgen or ())
+    beste = sorted(((sim, i) for i, sim in sims.items() if i in erlaubt), reverse=True)[:n]
+    return [{"movie_id": i, "score": sim} for sim, i in beste]
 
 
 def _scale_mood_scores(items: list[dict]) -> list[dict]:
@@ -2355,12 +3860,99 @@ _FAMILIARITY_MAP = {
     "classic":    "classic timeless acclaimed",
     "unseen":     "",  # no query bias; enforced via filter below
     "surprise":   "unexpected unusual hidden gem",
+    "recent":     "new release",
 }
 _COMPANY_MAP = {
     "alone":   "introspective immersive",
     "partner": "romantic relationship warm",
     "friends": "crowd-pleaser group-friendly entertaining",
+    "kids":    "family friendly animated adventure for children",
+    "teens":   "family friendly adventure coming-of-age",
 }
+# "Mit Kindern" / "Mit Jugendlichen" setzen eine harte Altersgrenze — die
+# Antwort ist mehr als eine Stimmung (Testbericht).
+_COMPANY_MAX_AGE = {"kids": 6, "teens": 12}
+
+
+# Anteil der Stimmung an Auswahl und Zahl (Rest: Profil).
+QUIZ_STIMMUNG = 0.6
+# Die Abfrage des Assistenten ist eine Wortreihe ("calm gentle heartwarming
+# ..."), kein Satz - ihre Werte liegen anders als bei der Stimmungssuche.
+# Gemessen am 24.11.2026 mit bge-m3 ueber alle Stimmungen und Begleitungen:
+# bester Treffer 0,43-0,56, 60. Treffer 0,37-0,48. Die Skala liegt deshalb
+# etwas tiefer und breiter als die der Stimmungssuche, in deren Skalenbreiten
+# angegeben, damit sie mit dem Einbettungsmodell mitgeht:
+# 0 % = mood_floor - 0,4 Breiten, 100 % = mood_ceil + 0,1 Breiten
+# (bge-m3: 0,40 bis 0,55).
+QUIZ_UNTEN = 0.4
+QUIZ_OBEN = 0.1
+
+# Qualitaet (Nachtest 03.12.2026): auf "lustig + mit Kindern" kamen Herbie
+# (5,9), 7 Zwerge (5,5) und Cars 2 (6,2), Paddington (7,1-7,5) gar nicht.
+# Der Rang kannte nur Stimmung und Profil. Jetzt:
+#   * Titel unter QUIZ_MIN_WERTUNG fallen heraus, solange danach noch genug
+#     uebrig sind (ohne Wertung: bleiben);
+#   * die Wertung geht mit QUIZ_QUALITAET in den Rang ein, linear von
+#     QUIZ_WERTUNG_MITTE - QUIZ_WERTUNG_BREITE (-1) bis + QUIZ_WERTUNG_BREITE (+1);
+#   * passt ein Genre zur Stimmung (lustig -> Komoedie), gibt es
+#     QUIZ_GENRE_BONUS dazu - auf "lustig" stand sonst "Epic" (Abenteuer,
+#     Animation) oben, ganz ohne Komoedie.
+# Die angezeigte Zahl bleibt Stimmung + Profil: die Wertung steht als Stern
+# ohnehin auf der Karte.
+QUIZ_MIN_WERTUNG = 6.0
+QUIZ_QUALITAET = 0.15
+QUIZ_WERTUNG_MITTE = 6.5
+QUIZ_WERTUNG_BREITE = 1.5
+QUIZ_GENRE_BONUS = 0.06
+_QUIZ_STIMMUNG_GENRES = {
+    "funny": {"komödie"},
+    "exciting": {"action", "thriller", "abenteuer", "krimi"},
+    "thoughtful": {"drama", "dokumentarfilm", "historie"},
+}
+# Mit Altersgrenze bleibt nur ein Teil der Bibliothek uebrig (bei 6 Jahren
+# rund ein Viertel); aus 60 Kandidaten wurden so 42, und Paddington lag nicht
+# im Fenster. Wie bei der Stimmungssuche (by_mood) groesser.
+QUIZ_FENSTER = 60
+QUIZ_FENSTER_ALTER = 160
+
+
+def _quiz_qualitaet(m: dict) -> float:
+    """-1..1 aus der Community-Wertung, 0 ohne Wertung."""
+    w = m.get("rating")
+    if not w:
+        return 0.0
+    return max(-1.0, min(1.0, (float(w) - QUIZ_WERTUNG_MITTE) / QUIZ_WERTUNG_BREITE))
+
+
+def _quiz_bewerten(user_id: int, items: list[dict],
+                   mood: Optional[str] = None) -> dict[str, tuple[float, int, int]]:
+    """Je Titel (Rang, Stimmung %, Profil %). Der Rang nutzt die Stimmung
+    unbeschnitten, damit sie auch unterhalb von 0 % noch sortiert; dazu
+    Wertung und Stimmungs-Genre (siehe QUIZ_QUALITAET)."""
+    from embeddings import profile_all_similarities, passung_prozent
+    from jellyfin import translate_genre
+    s = skala()
+    breite = max(1e-6, s["mood_ceil"] - s["mood_floor"])
+    unten = s["mood_floor"] - QUIZ_UNTEN * breite
+    oben = s["mood_ceil"] + QUIZ_OBEN * breite
+    try:
+        sims = profile_all_similarities(user_id)
+    except Exception as e:
+        log.warning("Entdecken: Profilwerte nicht verfuegbar: %s", e)
+        sims = {}
+    passende = _QUIZ_STIMMUNG_GENRES.get(mood or "", set())
+    out = {}
+    for m in items:
+        lin = ((m.get("score") or 0) - unten) / (oben - unten)
+        stimmung = int(round(max(0.0, min(1.0, lin)) * 100))
+        sim = sims.get(m["movie_id"])
+        profil = 50 if sim is None else passung_prozent(sim)
+        rang = QUIZ_STIMMUNG * lin + (1 - QUIZ_STIMMUNG) * profil / 100
+        rang += QUIZ_QUALITAET * _quiz_qualitaet(m)
+        if passende and {translate_genre(g).lower() for g in m.get("genres") or []} & passende:
+            rang += QUIZ_GENRE_BONUS
+        out[m["movie_id"]] = (rang, stimmung, profil)
+    return out
 
 
 @sichtbarkeit.mit_sicht
@@ -2381,6 +3973,9 @@ def quiz_recommend(user_id: int, answers: dict, n: int = 3,
     time_bucket = answers.get("time_bucket") or "any"
     familiarity = answers.get("familiarity") or "surprise"
     company = answers.get("company") or "alone"
+    if company in _COMPANY_MAX_AGE:
+        grenze = _COMPANY_MAX_AGE[company]
+        max_age = grenze if max_age is None else min(max_age, grenze)
     genre = (answers.get("genre") or "").strip()
     media_type = answers.get("media_type") or "any"
 
@@ -2403,7 +3998,12 @@ def quiz_recommend(user_id: int, answers: dict, n: int = 3,
     # Pull a wide candidate pool — the vector search filters on type
     typ_filter = media_type if media_type in ("movie", "series") else None
     sicht = sichtbarkeit.laden(user_id)
-    raw = search_by_text(query, k=60, media_type=typ_filter,
+    fenster = QUIZ_FENSTER if max_age is None else QUIZ_FENSTER_ALTER
+    # Nur Ungesehenes gefragt: Gesehenes belegte sonst Plaetze im Fenster
+    # (wie bei by_mood).
+    if familiarity in ("unseen", "recent"):
+        fenster += len(seen)
+    raw = search_by_text(query, k=fenster, media_type=typ_filter,
                          exclude_ids=sicht.verborgen())
     hydrated = sicht.filtern(_hydrate(raw))
 
@@ -2414,6 +4014,16 @@ def quiz_recommend(user_id: int, answers: dict, n: int = 3,
     # Filme durch einen Filter, der gerade fuer Kinder gesetzt wurde.
     if max_age is not None:
         hydrated = [m for m in hydrated if _erlaubt_bis_alter(m, max_age)]
+    # No-Go-Genres aus dem Kennenlernen - ausser genau das Genre ist gewaehlt.
+    import kennenlernen
+    from jellyfin import translate_genre
+    hydrated = kennenlernen.ohne_nogos(
+        user_id, hydrated,
+        gefragt={translate_genre(genre).lower()} if genre and genre.lower() != "any" else ())
+    # Dokus ueber reale Verbrechen nur, wenn das Genre Dokumentarfilm gewaehlt ist.
+    from inhaltsfilter import ohne_heikles
+    hydrated = ohne_heikles(hydrated, erlaubt=bool(
+        genre and translate_genre(genre).lower() in _DOKU_GENRES))
 
     def matches_runtime(m: dict) -> bool:
         rt = m.get("runtime_min")
@@ -2429,6 +4039,9 @@ def quiz_recommend(user_id: int, answers: dict, n: int = 3,
             return not is_seen
         if familiarity == "classic":
             return is_seen
+        if familiarity == "recent":
+            # Echte Neuerscheinungen: dieses und die zwei Jahre davor.
+            return not is_seen and (m.get("year") or 0) >= datetime.now().year - 2
         return True  # surprise: either is fine
 
     def matches_genre(m: dict) -> bool:
@@ -2454,26 +4067,41 @@ def quiz_recommend(user_id: int, answers: dict, n: int = 3,
     if len(filtered) < n and genre and genre.lower() != "any":
         filtered = [m for m in hydrated
                     if matches_runtime(m) and matches_familiarity(m)]
+    # "Frisch erschienen" mit zu wenig Neuem: erst auf die neuesten
+    # ungesehenen Titel ausweichen, bevor das Alter ganz egal wird.
+    if len(filtered) < n and familiarity == "recent":
+        ungesehen = [m for m in hydrated
+                     if matches_runtime(m) and m["movie_id"] not in seen]
+        ungesehen.sort(key=lambda m: m.get("year") or 0, reverse=True)
+        filtered = ungesehen[:max(n * 3, 9)]
     if len(filtered) < n:
         filtered = [m for m in hydrated if matches_runtime(m)]
-
-    picked = _pick_diverse(filtered, n=n) if len(filtered) >= n else filtered[:n]
+    # Schwach bewertete Titel heraus, solange genug uebrig bleiben (siehe
+    # QUIZ_MIN_WERTUNG). Ohne Wertung bleibt ein Titel drin.
+    gut = [m for m in filtered if not m.get("rating") or m["rating"] >= QUIZ_MIN_WERTUNG]
+    if len(gut) >= n:
+        filtered = gut
 
     # Bewertung aus zwei Teilen: wie gut der Treffer zur *Stimmung* passt
     # (Aehnlichkeit zur Abfrage) und wie gut zum Profil. Nur nach Profil zu
     # sortieren hat die Stimmungsauswahl wirkungslos gemacht — auf "entspannt"
     # stand "Armageddon" oben, weil es zum Actionprofil passt.
-    from embeddings import profile_movie_similarity
-    roh = [p.get("score") or 0 for p in picked] or [0]
-    lo, hi = min(roh), max(roh)
+    #
+    # Seit Paket 4 (Testbericht) waehlt dieselbe Mischung auch AUS: vorher
+    # bestimmte allein die Naehe zur Anfrage, welche drei Titel es wurden, das
+    # Profil kam erst danach in die Zahl. Und die Stimmung ist absolut: vorher
+    # bekam der beste der drei immer 100 % Stimmung, auch wenn alle schwach
+    # passten.
+    bewertet = _quiz_bewerten(user_id, filtered, mood)
+    filtered.sort(key=lambda m: bewertet[m["movie_id"]][0], reverse=True)
+    picked = _pick_diverse(filtered, n=n) if len(filtered) >= n else filtered[:n]
+
     results = []
     for p in picked:
-        sim = profile_movie_similarity(user_id, p["movie_id"])
-        profil = 50 if sim is None else int(round(max(0.0, min(1.0, (sim - 0.3) / 0.5)) * 100))
-        stimmung = 100 if hi <= lo else int(round(((p.get("score") or 0) - lo) / (hi - lo) * 100))
+        _rang, stimmung, profil = bewertet[p["movie_id"]]
         results.append({
             **p,
-            "match_score": int(round(0.6 * stimmung + 0.4 * profil)),
+            "match_score": int(round(QUIZ_STIMMUNG * stimmung + (1 - QUIZ_STIMMUNG) * profil)),
             "stimmung_score": stimmung,
             "profil_score": profil,
             "match_reason": _mechanical_reason(profile, p, user_id, sprache),
@@ -2483,11 +4111,19 @@ def quiz_recommend(user_id: int, answers: dict, n: int = 3,
     # 77, 67, 69 sofort auf.
     results.sort(key=lambda r: r["match_score"], reverse=True)
 
+    # Das gewaehlte Genre musste weichen (oben gelockert): die Oberflaeche
+    # sagt das dazu. Im Test kamen auf "Mit Kindern + Horror" kommentarlos
+    # Abenteuer-Trickfilme.
+    genre_gewaehlt = bool(genre and genre.lower() != "any")
+    genre_gelockert = (genre_gewaehlt and bool(picked)
+                       and not any(matches_genre(p) for p in picked))
+
     return {
         "query": query,
         "answers": answers,
         "max_age": max_age,
         "filtered_count": len(filtered),
+        "genre_gelockert": genre_gelockert,
         "results": results,
     }
 
@@ -2497,11 +4133,12 @@ def quiz_recommend(user_id: int, answers: dict, n: int = 3,
 # ---------------------------------------------------------------------------
 
 def _weekly_in_sprache(user_id: int, cache_key: str, payload: dict,
-                       sprache: str) -> dict:
+                       sprache: str, beginn: Optional[datetime] = None) -> dict:
     """Die Begruendung der Serie der Woche steht in der Sprache, in der sie
     gebaut wurde (``payload["sprache"]``, alte Eintraege: deutsch). Hat der
     Nutzer inzwischen umgeschaltet, wird NUR der Text neu gebaut — die Serie
-    bleibt dieselbe, sonst wechselte mit der Sprache auch die Empfehlung."""
+    bleibt dieselbe, sonst wechselte mit der Sprache auch die Empfehlung.
+    ``beginn``: wann der Aufrufer ``payload`` gelesen hat (siehe _cache_put)."""
     if payload.get("sprache", texte.STANDARD) == sprache or not payload.get("series"):
         return payload
     try:
@@ -2514,7 +4151,7 @@ def _weekly_in_sprache(user_id: int, cache_key: str, payload: dict,
             if row:
                 row.payload_json = json.dumps(payload, ensure_ascii=False)
                 s.add(row)
-                s.commit()
+                sichtbarkeit.festschreiben(s, cache_key, beginn)
     except Exception as e:
         log.warning("Serie der Woche: Begruendung in %s nicht gebaut: %s", sprache, e)
     return payload
@@ -2533,6 +4170,7 @@ def weekly_series_pick(user_id: int, sprache: Optional[str] = None) -> dict:
       5. Cache under key `u:{id}:weekly:{YYYY-WW}` for 7 days.
     """
     from datetime import datetime
+    beginn = sichtbarkeit.berechnungsbeginn()       # siehe _cache_put
     sprache = _sp(sprache)
     iso_year, iso_week, _ = datetime.utcnow().isocalendar()
     cache_key = f"u:{user_id}:weekly:{iso_year}-{iso_week:02d}"
@@ -2547,19 +4185,23 @@ def weekly_series_pick(user_id: int, sprache: Optional[str] = None) -> dict:
             fertig = None
         if fertig is not None:
             serie = fertig.get("series") or {}
-            # Eine inzwischen verborgene Serie der Woche wird nicht
-            # ausgeliefert, sondern ersetzt (der Eintrag unten ueberschreibt
-            # den alten).
-            if not serie or sicht.serie(serie.get("movie_id")):
-                return _weekly_in_sprache(user_id, cache_key, fertig, sprache)
+            # Eine inzwischen verborgene oder ausgeblendete Serie der Woche
+            # wird nicht ausgeliefert, sondern ersetzt (der Eintrag unten
+            # ueberschreibt den alten). Ausgeblendet: bis 12/2026 verwarf das
+            # Ausblenden den ganzen Wochenstand, siehe invalidate_user_cache.
+            if not serie or (sicht.serie(serie.get("movie_id"))
+                             and serie.get("movie_id") not in dismissed_ids(user_id)):
+                return _weekly_in_sprache(user_id, cache_key, fertig, sprache, beginn)
 
     profile = build_profile(user_id)
     seen = profile["seen_ids"]
-    query = profile_to_query_text(profile) or "great acclaimed tv series"
+    import kennenlernen
+    query = kennenlernen.profiltext(user_id, profile) or "great acclaimed tv series"
 
     raw = search_by_text(query, k=40, media_type="series",
                          exclude_ids=sicht.verborgen())
-    hydrated = sicht.filtern(_hydrate(raw))
+    from inhaltsfilter import ohne_heikles
+    hydrated = ohne_heikles(kennenlernen.ohne_nogos(user_id, sicht.filtern(_hydrate(raw))))
     candidates = [it for it in hydrated
                   if it["movie_id"] not in seen
                   and it["movie_id"] not in dismissed_ids(user_id)]
@@ -2598,18 +4240,21 @@ def weekly_series_pick(user_id: int, sprache: Optional[str] = None) -> dict:
     payload = {
         "week": f"{iso_year}-W{iso_week:02d}",
         "series": pick,
-        "match_score": int(round(max(0.0, min(1.0, (pick.get("score") or 0)
-                                              if False else 0.5)) * 100)),
+        # Bis 12/2026 stand hier fest 50 ("if False else 0.5") — auf der
+        # Startseite erschien das als "50 % Passung". Die echte Passung setzt
+        # woche_mit_passung() beim Ausliefern, auch fuer alte Wochenstaende.
+        "match_score": None,
         "reason": _mechanical_reason(profile, {**pick, "media_type": "series"},
                                      user_id, sprache),
         "sprache": sprache,
     }
 
+    # Seit Beginn verworfen: ausliefern ja, speichern nein.
     with get_session() as s:
         s.merge(RecommendationCache(
             key=cache_key,
             payload_json=json.dumps(payload, ensure_ascii=False),
             created_at=datetime.utcnow(),
         ))
-        s.commit()
+        sichtbarkeit.festschreiben(s, cache_key, beginn)
     return payload

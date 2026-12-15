@@ -57,7 +57,8 @@ export async function consumeSSE(res, onEvent) {
  * @param {string} message
  * @param {(chunk: string) => void} onChunk  Textstueck angehaengt
  * @param {{signal?: AbortSignal}} [opt]
- * @returns {Promise<{ok: boolean, error?: string, abgebrochen?: boolean, teiltext?: boolean}>}
+ * @returns {Promise<{ok: boolean, error?: string, abgebrochen?: boolean, teiltext?: boolean,
+ *                    links?: Record<string, string>}>}  ``links``: Titel-Links der fertigen Antwort
  */
 export async function askStreaming(message, onChunk, opt = {}) {
   const { signal } = opt;
@@ -78,10 +79,12 @@ export async function askStreaming(message, onChunk, opt = {}) {
 
   let failure = null;
   let gesehen = false;   // kam schon Text an, bevor es schiefging?
+  let links = {};
   try {
     await consumeSSE(res, (ev) => {
       if (ev.text) { gesehen = true; onChunk(ev.text); }
       else if (ev.error) failure = ev.error;
+      else if (ev.done) links = ev.links || {};
     });
   } catch (e) {
     /* Bricht der Lesevorgang selbst ab, warf askStreaming die Ausnahme bisher
@@ -89,7 +92,7 @@ export async function askStreaming(message, onChunk, opt = {}) {
     if (e?.name === 'AbortError') return { ok: false, abgebrochen: true, teiltext: gesehen };
     failure = failure ?? abbruch();
   }
-  return failure ? { ok: false, error: failure, teiltext: gesehen } : { ok: true };
+  return failure ? { ok: false, error: failure, teiltext: gesehen } : { ok: true, links };
 }
 
 /** Laedt den bisherigen Verlauf. Dock und Vollbildseite teilen ihn sich. */
@@ -99,7 +102,8 @@ export async function loadHistory(limit = 20) {
     if (!r.ok) return [];
     const data = await r.json();
     return (data.items || [])
-      .map(it => ({ id: it.id, role: it.role, content: it.content, status: it.status }))
+      .map(it => ({ id: it.id, role: it.role, content: it.content, status: it.status,
+                    links: it.links || {} }))
       .slice(-limit);
   } catch { return []; }
 }

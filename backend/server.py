@@ -38,10 +38,11 @@ from urllib.parse import quote
 
 import anyio
 from starlette.datastructures import Headers
-from starlette.responses import FileResponse, PlainTextResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.websockets import WebSocketClose
 
 import config
+from dateiantwort import GanzeDatei
 import main as _backend
 
 _API = "/api"
@@ -126,6 +127,10 @@ async def app(scope, receive, send):
         return
     if art == "http":
         send = _mit_sicherheitskoepfen(send)
+        # getattr: ein Ersatz-main (Tests, Werkzeuge) kennt das Feld nicht.
+        if getattr(_backend, "START_ANGEHALTEN", None):
+            await _angehalten(scope, receive, send)
+            return
 
     pfad = scope.get("path") or "/"
     if pfad == _API or pfad.startswith(_API + "/"):
@@ -140,6 +145,69 @@ async def app(scope, receive, send):
         await WebSocketClose()(scope, receive, send)
         return
     await _statisch(scope, receive, send)
+
+
+# ---------------------------------------------------------------------------
+# Angehaltener Start (main.START_ANGEHALTEN)
+# ---------------------------------------------------------------------------
+# Scheitert beim Start eine Migration, laeuft das Backend nicht weiter (siehe
+# main._startup). Dann gibt es nur noch diese Antworten, alle mit 503:
+#   * /api/..., /health, /metrics: JSON. Der HEALTHCHECK des Containers
+#     (curl -f auf /api/health) schlaegt damit fehl, ein Monitoring auf
+#     /health meldet den Ausfall, und eine schon offene Oberflaeche zeigt den
+#     Text aus "detail" wie jede andere Fehlermeldung.
+#   * alles andere: eine kleine Seite ohne Skripte, auf Deutsch und Englisch -
+#     die Spracheinstellung steht in der Datenbank, und die ist gerade nicht
+#     verlaesslich.
+# Die Ursache steht bewusst nur im Container-Log: die Seite ist ohne Anmeldung
+# zu sehen, und eine SQLite-Fehlermeldung nennt Tabellen und Werte.
+_ANGEHALTEN_TEXT = ("CinematekAI ist angehalten: Ein Datenbank-Update ist beim Start "
+                    "fehlgeschlagen. / CinematekAI is stopped: a database update failed "
+                    "at startup.")
+_ANGEHALTEN_SEITE = """<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CinematekAI ist angehalten</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:2rem 1.25rem;line-height:1.5}
+main{max-width:38rem;margin:0 auto}
+h1{font-size:1.4rem;margin:0 0 .75rem}
+h2{font-size:1.1rem;margin:2rem 0 .5rem}
+code{background:#222;padding:.1rem .3rem;border-radius:.25rem}
+hr{border:0;border-top:1px solid #333;margin:2rem 0}
+</style></head>
+<body><main>
+<h1>CinematekAI ist angehalten</h1>
+<p>Beim Start ist ein Datenbank-Update fehlgeschlagen. Damit nichts mit einem halb
+umgestellten Stand weiterläuft, hat CinematekAI die Änderungen zurückgenommen und
+startet nicht weiter. Deine Daten sind unverändert.</p>
+<p><strong>Für den Admin:</strong> Die Ursache steht im Log des Containers
+(<code>docker logs cinematekai</code>). Bis sie behoben ist, kannst du die vorherige
+Version wieder starten.</p>
+<hr>
+<h2 lang="en">CinematekAI is stopped</h2>
+<p lang="en">A database update failed at startup. So that nothing keeps running on a
+half-converted database, CinematekAI rolled the changes back and did not finish
+starting. Your data is unchanged.</p>
+<p lang="en"><strong>For the admin:</strong> the cause is in the container log
+(<code>docker logs cinematekai</code>). Until it is fixed, you can start the previous
+version again.</p>
+</main></body></html>
+""".encode("utf-8")
+
+
+async def _angehalten(scope, receive, send):
+    pfad = scope.get("path") or "/"
+    koepfe = {"Cache-Control": "no-store", "Retry-After": "300"}
+    if pfad == _API or pfad.startswith(_API + "/") or pfad in _DURCHREICHEN:
+        antwort: Response = JSONResponse(
+            {"ok": False, "angehalten": getattr(_backend, "START_ANGEHALTEN", None),
+             "detail": _ANGEHALTEN_TEXT, "version": config.VERSION},
+            status_code=503, headers=koepfe)
+    else:
+        antwort = Response(_ANGEHALTEN_SEITE, status_code=503,
+                           media_type="text/html; charset=utf-8", headers=koepfe)
+    await antwort(scope, receive, send)
 
 
 def _ohne_praefix(scope: dict) -> dict:
@@ -214,8 +282,12 @@ def _typ(datei: Path) -> str:
 
 
 def _datei_antwort(scope, datei: Path, st: os.stat_result, cache: str) -> Response:
-    antwort = FileResponse(datei, media_type=_typ(datei), stat_result=st,
-                           headers={"Cache-Control": cache})
+    # GanzeDatei statt FileResponse: Starlette 1.x wertete einen Range-Kopf
+    # sonst selbst aus - ein kaputter oder fremder bekaeme 400 statt der
+    # Datei (bis 0.38.6: immer die ganze Datei, so bleibt es).
+    antwort = GanzeDatei(datei, media_type=_typ(datei), stat_result=st,
+                         headers={"Cache-Control": cache})
+    antwort.headers["accept-ranges"] = "none"       # und sagt das auch
     # "no-cache" heisst: der Browser fragt jedes Mal nach, schickt aber das
     # ETag mit. Stimmt es, reicht ein leeres 304 statt der ganzen Datei.
     etag = antwort.headers.get("etag")

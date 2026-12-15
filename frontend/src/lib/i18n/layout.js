@@ -18,15 +18,29 @@ export default {
     // Leiste
     zumInhalt: 'Zum Inhalt springen',
     menue: 'Menü',
-    home: 'Home',
+    home: 'Start',
     filme: 'Filme',
     serien: 'Serien',
-    discover: 'Discover',
-    favoriten: 'Favoriten',
+    discover: 'Entdecken',
+    gemeinsam: 'Gemeinsam',
+    bewerten: 'Bewerten',
     chat: 'Chat',
     admin: 'Admin',
-    logout: 'Logout',
+    assistent: 'Assistent',
+    assistentOeffnen: 'Assistent öffnen – fragt auf jeder Seite mit',
+    kontoMenue: 'Menü von {name}: Konto, Sprache, Abmelden',
+    kiWarnung: 'Das KI-Hauptmodell scheitert gerade – Einzelheiten unter Admin',
+    logout: 'Abmelden',
     laden: 'Lade…',
+    abgleichAusstehend: 'Dein Konto wird gerade mit Jellyfin abgeglichen. Bis das geklappt hat, zeigt '
+      + 'CinematekAI keine Titel an – so taucht nichts auf, was für dein Konto gesperrt ist. Die Seite '
+      + 'lädt von selbst neu, sobald es so weit ist.',
+    abgleichSerien: 'Dein Konto wird gerade mit Jellyfin abgeglichen. Filme sind schon da, Serien zeigt '
+      + 'CinematekAI erst danach an – so taucht nichts auf, was für dein Konto gesperrt ist. Die Seite lädt '
+      + 'von selbst neu, sobald es so weit ist.',
+    abgleichFilme: 'Dein Konto wird gerade mit Jellyfin abgeglichen. Serien sind schon da, Filme zeigt '
+      + 'CinematekAI erst danach an – so taucht nichts auf, was für dein Konto gesperrt ist. Die Seite lädt '
+      + 'von selbst neu, sobald es so weit ist.',
 
     // Abspann (Quellenangabe TMDB)
     abspann: 'Abspann',
@@ -39,15 +53,20 @@ export default {
     adminBereiche: 'Admin-Bereiche',
     adminBenutzerJobs: 'Benutzer & Jobs',
     adminEinstellungen: 'Einstellungen',
+    adminAufraeumen: 'Aufräumen',
 
     // Fehlerseite
     fehlerSeitentitel: 'Seite nicht gefunden — CinematekAI',
     nichtGefunden: 'Seite nicht gefunden',
+    nurAdminsTitel: 'Nur für Admins',
+    nurAdminsText: 'Diesen Bereich sehen nur Personen mit Admin-Rechten. Wenn du etwas einstellen möchtest, frag die Person, die CinematekAI eingerichtet hat.',
+    meinKonto: 'Zu meinem Konto',
     schiefgelaufen: 'Da ist etwas schiefgelaufen',
     nichtGefundenText: 'Diese Adresse gibt es nicht. Vielleicht wurde der Titel aus der Bibliothek entfernt oder der Link ist veraltet.',
     unbekannterFehler: 'Unbekannter Fehler',
     fehlerCode: '(Code {status})',
     zurStartseite: 'Zur Startseite',
+    zurueck: '← Zurück',
     zurFilmliste: 'Zur Filmliste',
   },
   en: {
@@ -58,11 +77,25 @@ export default {
     filme: 'Movies',
     serien: 'Series',
     discover: 'Discover',
-    favoriten: 'Favorites',
+    gemeinsam: 'Together',
+    bewerten: 'Rate',
     chat: 'Chat',
     admin: 'Admin',
+    assistent: 'Assistant',
+    assistentOeffnen: 'Open the assistant – works on every page',
+    kontoMenue: 'Menu for {name}: account, language, log out',
+    kiWarnung: 'The main AI model is currently failing – details under Admin',
     logout: 'Log out',
     laden: 'Loading…',
+    abgleichAusstehend: 'Your account is being matched with Jellyfin. Until that has worked, CinematekAI '
+      + 'shows no titles, so nothing that is blocked for your account appears. The page reloads by itself '
+      + 'once it is ready.',
+    abgleichSerien: 'Your account is being matched with Jellyfin. Movies are already there; series appear once '
+      + 'that has worked, so nothing that is blocked for your account shows up. The page reloads by itself '
+      + 'once it is ready.',
+    abgleichFilme: 'Your account is being matched with Jellyfin. Series are already there; movies appear once '
+      + 'that has worked, so nothing that is blocked for your account shows up. The page reloads by itself '
+      + 'once it is ready.',
 
     // Abspann (Quellenangabe TMDB)
     abspann: 'Credits',
@@ -75,15 +108,20 @@ export default {
     adminBereiche: 'Admin sections',
     adminBenutzerJobs: 'Users & Jobs',
     adminEinstellungen: 'Settings',
+    adminAufraeumen: 'Clean-up',
 
     // Fehlerseite
     fehlerSeitentitel: 'Page not found — CinematekAI',
     nichtGefunden: 'Page not found',
+    nurAdminsTitel: 'Admins only',
+    nurAdminsText: 'Only people with admin rights can see this area. If you want to change a setting, ask whoever set up CinematekAI.',
+    meinKonto: 'Go to my account',
     schiefgelaufen: 'Something went wrong',
     nichtGefundenText: "This address doesn't exist. Maybe the title was removed from the library or the link is out of date.",
     unbekannterFehler: 'Unknown error',
     fehlerCode: '(code {status})',
     zurStartseite: 'Back to home',
+    zurueck: '← Back',
     zurFilmliste: 'Go to movies',
   },
 };

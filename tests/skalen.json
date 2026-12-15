@@ -1,0 +1,371 @@
+Nachgebaut aus der Tabellenausgabe der Messung vom 10.10.2026 (3 Nachkommastellen).
+{
+ "bge-m3": {
+  "vektoren": 486,
+  "profile": {
+   "1": {
+    "median": 0.5921,
+    "p95": 0.6638,
+    "max": 0.7171
+   },
+   "2": {
+    "median": 0.5421,
+    "p95": 0.6218,
+    "max": 0.76
+   },
+   "3": {
+    "median": 0.5497,
+    "p95": 0.6117,
+    "max": 0.7486
+   }
+  },
+  "sinnvoll": {
+   "lustiger Tierfilm für Kinder": {
+    "top1": 0.523,
+    "top3": 0.515,
+    "top5": 0.512,
+    "top10": 0.499,
+    "top30": 0.474,
+    "p99": 0.512,
+    "p95": 0.476,
+    "median": 0.384
+   },
+   "spannender Thriller": {
+    "top1": 0.541,
+    "top3": 0.537,
+    "top5": 0.533,
+    "top10": 0.526,
+    "top30": 0.51,
+    "p99": 0.531,
+    "p95": 0.511,
+    "median": 0.458
+   },
+   "romantische Komödie": {
+    "top1": 0.527,
+    "top3": 0.512,
+    "top5": 0.506,
+    "top10": 0.489,
+    "top30": 0.468,
+    "p99": 0.499,
+    "p95": 0.472,
+    "median": 0.404
+   },
+   "Film über Gangster": {
+    "top1": 0.45,
+    "top3": 0.43,
+    "top5": 0.422,
+    "top10": 0.411,
+    "top30": 0.398,
+    "p99": 0.418,
+    "p95": 0.4,
+    "median": 0.342
+   },
+   "Science-Fiction im Weltraum": {
+    "top1": 0.375,
+    "top3": 0.36,
+    "top5": 0.357,
+    "top10": 0.348,
+    "top30": 0.327,
+    "p99": 0.356,
+    "p95": 0.333,
+    "median": 0.273
+   },
+   "gruseliger Horrorfilm": {
+    "top1": 0.557,
+    "top3": 0.551,
+    "top5": 0.548,
+    "top10": 0.542,
+    "top30": 0.521,
+    "p99": 0.547,
+    "p95": 0.524,
+    "median": 0.476
+   },
+   "Dokumentation über Natur": {
+    "top1": 0.381,
+    "top3": 0.369,
+    "top5": 0.365,
+    "top10": 0.349,
+    "top30": 0.333,
+    "p99": 0.361,
+    "p95": 0.335,
+    "median": 0.278
+   },
+   "Animationsfilm mit Tieren": {
+    "top1": 0.506,
+    "top3": 0.489,
+    "top5": 0.483,
+    "top10": 0.474,
+    "top30": 0.453,
+    "p99": 0.482,
+    "p95": 0.46,
+    "median": 0.397
+   },
+   "Krieg und Geschichte": {
+    "top1": 0.398,
+    "top3": 0.372,
+    "top5": 0.353,
+    "top10": 0.346,
+    "top30": 0.319,
+    "p99": 0.352,
+    "p95": 0.323,
+    "median": 0.258
+   },
+   "etwas Leichtes zum Abschalten": {
+    "top1": 0.451,
+    "top3": 0.442,
+    "top5": 0.44,
+    "top10": 0.43,
+    "top30": 0.416,
+    "p99": 0.438,
+    "p95": 0.417,
+    "median": 0.378
+   },
+   "Superhelden Action": {
+    "top1": 0.478,
+    "top3": 0.471,
+    "top5": 0.456,
+    "top10": 0.45,
+    "top30": 0.433,
+    "p99": 0.455,
+    "p95": 0.435,
+    "median": 0.364
+   },
+   "Weihnachtsfilm für die Familie": {
+    "top1": 0.506,
+    "top3": 0.448,
+    "top5": 0.447,
+    "top10": 0.434,
+    "top30": 0.421,
+    "p99": 0.442,
+    "p95": 0.424,
+    "median": 0.371
+   }
+  },
+  "unsinnig": {
+   "ungarischer Stummfilm über Trakt": {
+    "top1": 0.459,
+    "top3": 0.401,
+    "top5": 0.395,
+    "top10": 0.385,
+    "top30": 0.363,
+    "p99": 0.395,
+    "p95": 0.367,
+    "median": 0.308
+   },
+   "Anleitung Steuererklärung Formul": {
+    "top1": 0.361,
+    "top3": 0.352,
+    "top5": 0.35,
+    "top10": 0.347,
+    "top30": 0.335,
+    "p99": 0.349,
+    "p95": 0.336,
+    "median": 0.299
+   },
+   "Rezept Linsensuppe mit Speck": {
+    "top1": 0.344,
+    "top3": 0.335,
+    "top5": 0.326,
+    "top10": 0.314,
+    "top30": 0.298,
+    "p99": 0.318,
+    "p95": 0.302,
+    "median": 0.252
+   },
+   "Bedienungsanleitung Waschmaschin": {
+    "top1": 0.345,
+    "top3": 0.342,
+    "top5": 0.337,
+    "top10": 0.334,
+    "top30": 0.321,
+    "p99": 0.337,
+    "p95": 0.323,
+    "median": 0.285
+   }
+  }
+ },
+ "nomic-embed-text": {
+  "vektoren": 1239,
+  "profile": {
+   "1": {
+    "median": 0.6079,
+    "p95": 0.7103,
+    "max": 0.7704
+   },
+   "2": {
+    "median": 0.5889,
+    "p95": 0.6987,
+    "max": 0.8288
+   },
+   "3": {
+    "median": 0.555,
+    "p95": 0.6817,
+    "max": 0.7999
+   }
+  },
+  "sinnvoll": {
+   "lustiger Tierfilm für Kinder": {
+    "top1": 0.619,
+    "top3": 0.615,
+    "top5": 0.611,
+    "top10": 0.605,
+    "top30": 0.592,
+    "p99": 0.603,
+    "p95": 0.576,
+    "median": 0.517
+   },
+   "spannender Thriller": {
+    "top1": 0.649,
+    "top3": 0.645,
+    "top5": 0.628,
+    "top10": 0.616,
+    "top30": 0.601,
+    "p99": 0.611,
+    "p95": 0.588,
+    "median": 0.498
+   },
+   "romantische Komödie": {
+    "top1": 0.67,
+    "top3": 0.664,
+    "top5": 0.662,
+    "top10": 0.646,
+    "top30": 0.619,
+    "p99": 0.637,
+    "p95": 0.598,
+    "median": 0.519
+   },
+   "Film über Gangster": {
+    "top1": 0.65,
+    "top3": 0.65,
+    "top5": 0.64,
+    "top10": 0.632,
+    "top30": 0.608,
+    "p99": 0.619,
+    "p95": 0.592,
+    "median": 0.47
+   },
+   "Science-Fiction im Weltraum": {
+    "top1": 0.669,
+    "top3": 0.664,
+    "top5": 0.66,
+    "top10": 0.652,
+    "top30": 0.627,
+    "p99": 0.643,
+    "p95": 0.611,
+    "median": 0.528
+   },
+   "gruseliger Horrorfilm": {
+    "top1": 0.609,
+    "top3": 0.601,
+    "top5": 0.584,
+    "top10": 0.572,
+    "top30": 0.557,
+    "p99": 0.568,
+    "p95": 0.545,
+    "median": 0.456
+   },
+   "Dokumentation über Natur": {
+    "top1": 0.566,
+    "top3": 0.565,
+    "top5": 0.562,
+    "top10": 0.555,
+    "top30": 0.539,
+    "p99": 0.552,
+    "p95": 0.531,
+    "median": 0.479
+   },
+   "Animationsfilm mit Tieren": {
+    "top1": 0.627,
+    "top3": 0.617,
+    "top5": 0.617,
+    "top10": 0.61,
+    "top30": 0.587,
+    "p99": 0.602,
+    "p95": 0.578,
+    "median": 0.53
+   },
+   "Krieg und Geschichte": {
+    "top1": 0.642,
+    "top3": 0.624,
+    "top5": 0.615,
+    "top10": 0.603,
+    "top30": 0.574,
+    "p99": 0.597,
+    "p95": 0.564,
+    "median": 0.496
+   },
+   "etwas Leichtes zum Abschalten": {
+    "top1": 0.589,
+    "top3": 0.587,
+    "top5": 0.583,
+    "top10": 0.578,
+    "top30": 0.568,
+    "p99": 0.576,
+    "p95": 0.558,
+    "median": 0.508
+   },
+   "Superhelden Action": {
+    "top1": 0.559,
+    "top3": 0.535,
+    "top5": 0.534,
+    "top10": 0.53,
+    "top30": 0.508,
+    "p99": 0.521,
+    "p95": 0.494,
+    "median": 0.438
+   },
+   "Weihnachtsfilm für die Familie": {
+    "top1": 0.64,
+    "top3": 0.632,
+    "top5": 0.627,
+    "top10": 0.62,
+    "top30": 0.606,
+    "p99": 0.617,
+    "p95": 0.59,
+    "median": 0.509
+   }
+  },
+  "unsinnig": {
+   "ungarischer Stummfilm über Trakt": {
+    "top1": 0.66,
+    "top3": 0.631,
+    "top5": 0.624,
+    "top10": 0.619,
+    "top30": 0.605,
+    "p99": 0.614,
+    "p95": 0.59,
+    "median": 0.531
+   },
+   "Anleitung Steuererklärung Formul": {
+    "top1": 0.577,
+    "top3": 0.576,
+    "top5": 0.569,
+    "top10": 0.563,
+    "top30": 0.551,
+    "p99": 0.559,
+    "p95": 0.543,
+    "median": 0.498
+   },
+   "Rezept Linsensuppe mit Speck": {
+    "top1": 0.52,
+    "top3": 0.493,
+    "top5": 0.491,
+    "top10": 0.488,
+    "top30": 0.48,
+    "p99": 0.486,
+    "p95": 0.469,
+    "median": 0.419
+   },
+   "Bedienungsanleitung Waschmaschin": {
+    "top1": 0.573,
+    "top3": 0.562,
+    "top5": 0.561,
+    "top10": 0.557,
+    "top30": 0.538,
+    "p99": 0.555,
+    "p95": 0.525,
+    "median": 0.48
+   }
+  }
+ }
+}

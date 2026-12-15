@@ -1,8 +1,14 @@
 <script>
   import { page } from '$app/stores';
+  import ZurueckLink from '$lib/components/ZurueckLink.svelte';
+  import NichtGefunden from '$lib/components/NichtGefunden.svelte';
+  import Ausgeblendet from '$lib/components/Ausgeblendet.svelte';
   import { t, genre } from '$lib/i18n.svelte.js';
+  import { dockKontext } from '$lib/chatdock.svelte.js';
 
   let detail = $state(null);
+  /* Das Chat-Fenster (✦) weiss, welche Serie offen ist. */
+  $effect(() => dockKontext(detail?.series?.name));
   let episodes = $state([]);
   let episodesLoaded = $state(false);
   let showEpisodes = $state(false);
@@ -57,6 +63,64 @@
     toast = msg;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toast = ''; }, 2400);
+  }
+
+  /* Sterne und Merkliste wie auf der Filmseite (Testbericht: fuer Serien gab
+     es beides nicht, obwohl das Backend die Merkliste laengst konnte). Die
+     Texte teilt sich die Seite mit der Filmseite. */
+  const STARS = [1, 2, 3, 4, 5];
+  const toStars = (r) => (r == null ? 0 : Math.round(r / 2));
+  let ratingPending = $state(false);
+  let ratingHover = $state(0);
+  let wlPending = $state(false);
+
+  async function setRating(stars) {
+    const current = toStars(detail?.watch_state?.user_rating);
+    await wertungSetzen(stars === current ? null : stars * 2);
+  }
+
+  async function wertungSetzen(value) {
+    if (!detail || ratingPending) return;
+    const before = detail.watch_state.user_rating;
+    ratingPending = true;
+    detail.watch_state.user_rating = value;
+    try {
+      const r = await fetch(`/api/series/${id}/rating`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ rating: value }),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const d = await r.json();
+      if (!d.jellyfin_synced) showToast(t('serie.lokalGespeichert'));
+    } catch {
+      detail.watch_state.user_rating = before;
+      showToast(t('film.fehlerBewertung'));
+    } finally {
+      ratingPending = false;
+    }
+  }
+
+  async function toggleWatchlist() {
+    if (!detail || wlPending) return;
+    const next = !detail.watch_state.watchlist;
+    wlPending = true;
+    detail.watch_state.watchlist = next;
+    try {
+      const r = await fetch(`/api/watchlist/${id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ on: next, media_type: 'series' }),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    } catch {
+      detail.watch_state.watchlist = !next;
+      showToast(t('film.fehlerMerkliste'));
+    } finally {
+      wlPending = false;
+    }
   }
 
   async function toggleFav() {
@@ -151,17 +215,32 @@
     // Staffel 0 (Specials) ans Ende — sonst scrollt man erst an Bonusmaterial vorbei.
     return [...m.entries()].sort((a, b) => (a[0] === 0) - (b[0] === 0) || a[0] - b[0]);
   });
+  /* Nur die Staffel, in der man gerade ist, steht offen: die erste mit einer
+     ungesehenen Folge (sonst die erste). Bis 12/2026 klappten alle auf - bei
+     acht Staffeln 153 Zeilen am Stueck. */
+  const offeneStaffel = $derived.by(() => {
+    const regulaer = grouped.filter(([nr]) => nr !== 0);
+    if (!regulaer.length) return grouped[0]?.[0] ?? null;
+    const angefangen = regulaer.some(([, eps]) => eps.some((e) => e.played));
+    const aktuell = angefangen ? regulaer.find(([, eps]) => eps.some((e) => !e.played)) : null;
+    return (aktuell ?? regulaer[0])[0];
+  });
 </script>
 
-<svelte:head><title>{t('serie.seitentitel', { name: detail?.series?.name ?? t('serie.serie') })}</title></svelte:head>
+<svelte:head><title>{t('serie.seitentitel', { name: detail?.series?.name ?? (String(error ?? '').includes('404') ? t('serie.nichtGefunden') : t('serie.serie')) })}</title></svelte:head>
 
 <div class="series" id="inhalt">
-  <a class="back" href="/series">{t('serie.zurueck')}</a>
+  <ZurueckLink href="/series" label={t('serie.zurueck')} />
 
   {#if loading}
     <div class="loading">{t('serie.lade')}</div>
   {:else if error}
-    <div class="err">{t('serie.fehlerText', { text: error })}</div>
+    {#if String(error).includes('404')}
+      <NichtGefunden titel={t('serie.nichtGefunden')} text={t('serie.gibtEsNicht')}
+                     listeHref="/series" listeText={t('serie.zurSerienliste')} />
+    {:else}
+      <div class="err">{t('serie.fehlerText', { text: error })}</div>
+    {/if}
   {:else if detail}
     <div class="backdrop" style="background-image: url(/api/image/{detail.series.id}?type=Backdrop)">
       <div class="backdrop-fade"></div>
@@ -195,7 +274,7 @@
                 transform="rotate(-90 60 60)" />
               <text x="60" y="68" text-anchor="middle"
                 font-family="var(--font-display)" font-size="32" font-weight="600"
-                fill={scoreColor(detail.match_score)}>{detail.match_score}</text>
+                fill={scoreColor(detail.match_score)}>{detail.match_score}<tspan font-size="17" dx="2">%</tspan></text>
             </svg>
           </div>
           <div class="reason">
@@ -271,10 +350,44 @@
           <button class="fav" class:on={isFav} onclick={toggleFav} disabled={favPending}>
             {isFav ? t('serie.favoritAn') : t('serie.favoritAus')}
           </button>
+          <button class="fav" class:on={detail.watch_state?.watchlist}
+                  onclick={toggleWatchlist} disabled={wlPending}
+                  title={detail.watch_state?.watchlist ? t('film.vonMerkliste') : t('film.aufMerkliste')}>
+            {detail.watch_state?.watchlist ? t('film.gemerkt') : t('film.merken')}
+          </button>
           <button class="ep-toggle" onclick={loadEpisodes}>
             {showEpisodes ? t('serie.episodenAusblenden') : t('serie.episodenAnzeigen')}
           </button>
         </div>
+
+        {#if detail.watch_state}
+          <div class="rating-row">
+            <span class="rating-label">{t('film.deineWertung')}</span>
+            <div class="stars" role="group" aria-label={t('film.deineWertung')}
+                 onmouseleave={() => (ratingHover = 0)}>
+              {#each STARS as n}
+                <button class="star"
+                        class:filled={n <= (ratingHover || toStars(detail.watch_state.user_rating))}
+                        disabled={ratingPending}
+                        onmouseenter={() => (ratingHover = n)}
+                        onclick={() => setRating(n)}
+                        aria-label={t('film.sterneAria', { n })}
+                        title={n === toStars(detail.watch_state.user_rating)
+                                ? t('film.wertungZuruecknehmen')
+                                : t('film.sterneTitel', { n })}>★</button>
+              {/each}
+            </div>
+            {#if detail.watch_state.user_rating != null}
+              <span class="rating-value">{detail.watch_state.user_rating}/10</span>
+              <button class="rating-weg" disabled={ratingPending}
+                      onclick={() => wertungSetzen(null)}>{t('film.wertungEntfernen')}</button>
+            {/if}
+          </div>
+          {#if detail.watch_state.dismissed_until}
+            <Ausgeblendet id={detail.series.id} bis={detail.watch_state.dismissed_until}
+                          onWieder={() => (detail.watch_state.dismissed_until = null)} />
+          {/if}
+        {/if}
 
         {#if showEpisodes}
           <section class="episodes">
@@ -282,7 +395,7 @@
               <div class="ep-empty">{t('serie.keineEpisoden')}</div>
             {:else}
               {#each grouped as [seasonNum, eps]}
-                <details open={seasonNum !== 0} class="season">
+                <details open={seasonNum === offeneStaffel} class="season">
                   <summary>
                     {seasonNum === 0
                       ? t('serie.extrasStaffel', { n: eps.length })
@@ -290,12 +403,16 @@
                   </summary>
                   <div class="ep-list">
                     {#each eps as ep}
-                      <div class="ep" class:played={ep.played}>
+                      <!-- Jede Folge oeffnet sich in Jellyfin, wie der Abspielen-Knopf. -->
+                      <svelte:element this={ep.play_url ? 'a' : 'div'} class="ep" class:played={ep.played}
+                           href={ep.play_url || undefined} target={ep.play_url ? '_blank' : undefined}
+                           rel={ep.play_url ? 'noopener' : undefined}
+                           title={ep.play_url ? t('serie.folgeInJellyfin') : undefined}>
                         <span class="ep-num">S{seasonNum}E{ep.episode ?? '?'}</span>
                         <span class="ep-name">{ep.name}</span>
                         {#if ep.runtime_min}<span class="ep-time">{ep.runtime_min} min</span>{/if}
-                        {#if ep.played}<span class="ep-check">✓</span>{/if}
-                      </div>
+                        <span class="ep-check">{#if ep.played}✓{/if}</span>
+                      </svelte:element>
                     {/each}
                   </div>
                 </details>
@@ -315,14 +432,14 @@
     color: var(--text); font-family: var(--font-ui);
     min-height: 100vh; position: relative;
   }
-  .back {
+  .series :global(a.back) {
     position: absolute; top: 16px; left: 20px; z-index: 10;
     background: rgba(10,10,12,0.7); color: var(--accent);
     text-decoration: none; padding: 8px 14px; border-radius: 2px;
     border: 1px solid var(--border-strong); font-size: 13px;
     backdrop-filter: blur(6px);
   }
-  .back:hover { background: var(--surface); }
+  .series :global(a.back):hover { background: var(--surface); }
   .loading, .err {
     padding: 80px 20px; text-align: center; color: var(--text-muted);
   }
@@ -499,6 +616,9 @@
     padding: 8px 0; border-top: 1px solid var(--border);
     color: var(--text);
   }
+  a.ep { text-decoration: none; cursor: pointer; border-radius: 4px; }
+  a.ep:hover .ep-name, a.ep:focus-visible .ep-name { color: var(--accent); }
+  a.ep:hover { background: rgba(255, 255, 255, 0.03); }
   .ep.played .ep-name { color: var(--text-dim); }
   .ep-num {
     font-family: monospace; color: var(--text-dim); font-size: 12px;
@@ -543,4 +663,26 @@
     .ep { grid-template-columns: 60px 1fr auto; }
     .ep-time { display: none; }
   }
+  /* Sterne wie auf der Filmseite. */
+  .rating-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  .rating-label { font-size: 12px; color: var(--text-dim); }
+  .stars { display: flex; gap: 2px; }
+  .star {
+    background: none; border: none; padding: 0 1px; cursor: pointer;
+    font-size: 19px; line-height: 1; color: #444;
+    transition: color 0.12s, transform 0.12s;
+  }
+  .star.filled { color: var(--accent); }
+  .star:hover:not(:disabled) { transform: scale(1.15); }
+  .star:disabled { cursor: default; opacity: 0.6; }
+  .rating-value { font-size: 12px; color: var(--text-dim); }
+  .rating-weg {
+    min-height: 32px; padding: 0 var(--s-2);
+    background: none; border: 1px solid transparent; border-radius: var(--r-sm);
+    color: var(--text-muted); font-family: var(--font-ui); font-size: 12px;
+    text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
+  }
+  .rating-weg:hover:not(:disabled) { color: var(--danger); }
+  .rating-weg:disabled { opacity: 0.5; cursor: wait; }
+  @media (pointer: coarse) { .rating-weg { min-height: 44px; } }
 </style>

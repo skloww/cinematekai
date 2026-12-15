@@ -16,18 +16,30 @@
   import Row from '$lib/components/Row.svelte';
   import { appInfo } from '$lib/api.js';
   import { t, genre as genreName } from '$lib/i18n.svelte.js';
+  import { stufe } from '$lib/stufen.js';
 
   let movies = $state([]);
   let total = $state(0);
   let facets = $state({ genres: [], years: [] });
+  /* Jahrzehnte aus den Einzeljahren, neueste zuerst. */
+  const jahrzehnte = $derived.by(() => {
+    const m = new Map();
+    for (const y of facets.years ?? []) {
+      if (!y.year) continue;
+      const j = Math.floor(y.year / 10) * 10;
+      m.set(j, (m.get(j) ?? 0) + (y.count ?? 0));
+    }
+    return [...m].sort((a, b) => b[0] - a[0]).map(([jahrzehnt, anzahl]) => ({ jahrzehnt, anzahl }));
+  });
   let loading = $state(true);
   let error = $state('');
 
   let q = $state('');
   let genre = $state('');
-  let year = $state('');
+  let year = $state('');   // Jahrzehnt, z. B. '1990' (Name aus Kompatibilitaet mit alten Verlaufseintraegen)
   let played = $state('');
   let favOnly = $state(false);
+  let merkOnly = $state(false);
   /* Nur 65 von 450 Filmen haben eine deutsche Tonspur — fuer einen
      Familienabend ist das der schnellste Weg zum passenden Film. Der Filter
      laeuft im Backend, weil die Liste seitenweise kommt. */
@@ -42,8 +54,20 @@
   const KI_AB_WOERTERN = 3;
   let kiTreffer = $state([]);
   let kiLaeuft = $state(false);
+  /* "Nichts trifft das genau ..." bzw. "Ohne das Ausgeschlossene ..." aus
+     dem Backend (by_mood), wenn die Liste nur ungefaehr passt. */
+  let kiHinweis = $state('');
+  /* Starke Treffer, die man schon gesehen hat (die Suche zeigt nur Ungesehenes). */
+  let kiBekannt = $state([]);
   const wortzahl = (s) => s.trim().split(/\s+/).filter(Boolean).length;
   const kiGefragt = $derived(wortzahl(q) >= KI_AB_WOERTERN);
+
+  /* Derselbe Satz geht auch als woertlicher Titelfilter ans Backend und
+     findet dort fast nie etwas. Oben die Vorschlaege der KI, darunter
+     "0 von 459" und "Keine Treffer" — das widersprach sich. Solange die KI
+     etwas zeigt (oder noch sucht), treten Zaehler und Leerzustand zurueck. */
+  const kiStattLeere = $derived(kiGefragt && !loading && movies.length === 0
+                                && (kiTreffer.length > 0 || kiLaeuft));
 
   /* Wie bei der KI-Suche: beim Tippen loest jede Eingabe eine Abfrage aus,
      und die Antworten kommen nicht zwingend in der Reihenfolge zurueck, in
@@ -57,9 +81,10 @@
     const params = new URLSearchParams({ sort, order, limit: '500' });
     if (q) params.set('q', q);
     if (genre) params.set('genre', genre);
-    if (year) params.set('year', year);
+    if (year) params.set('decade', year);
     if (played) params.set('played', played);
     if (favOnly) params.set('favorites_only', 'true');
+    if (merkOnly) params.set('watchlist_only', 'true');
     if (deutschOnly) params.set('audio_lang', 'de');
     try {
       const r = await fetch('/api/movies?' + params.toString());
@@ -84,8 +109,11 @@
     try {
       const r = await fetch('/api/recommendations/mood?q=' + encodeURIComponent(text) + '&k=12');
       if (meins !== kiLauf) return;
-      kiTreffer = r.ok ? (await r.json()).results || [] : [];
-    } catch { if (meins === kiLauf) kiTreffer = []; }
+      const d = r.ok ? await r.json() : null;
+      kiTreffer = d?.results || [];
+      kiBekannt = d?.bekannt || [];
+      kiHinweis = (d?.ungefaehr || d?.nach_profil) ? (d.hinweis || '') : '';
+    } catch { if (meins === kiLauf) { kiTreffer = []; kiBekannt = []; kiHinweis = ''; } }
     finally { if (meins === kiLauf) kiLaeuft = false; }
   }
 
@@ -143,7 +171,8 @@
     if (!ausSchnappschuss) {
       const sp = $page.url.searchParams;
       if (sp.get('genre')) genre = sp.get('genre');
-      if (sp.get('year')) year = sp.get('year');
+      if (sp.get('year')) year = String(Math.floor(Number(sp.get('year')) / 10) * 10);
+      if (sp.get('decade')) year = sp.get('decade');
       if (sp.get('q')) q = sp.get('q');
       starteLadung();
     }
@@ -167,17 +196,21 @@
       load();
       const text = q.trim();
       if (wortzahl(text) >= KI_AB_WOERTERN) ladeKi(text);
-      else { kiTreffer = []; kiLauf++; kiLaeuft = false; }
+      else { kiTreffer = []; kiBekannt = []; kiLauf++; kiLaeuft = false; }
     }, 250);
   }
 
+  /* Setzt auch die Sortierung zurueck: im Test blieb nach "Filter
+     zuruecksetzen" z. B. "Jahr absteigend" stehen. */
   function zuruecksetzen() {
-    q = ''; genre = ''; year = ''; played = ''; favOnly = false; deutschOnly = false;
-    kiTreffer = []; kiLauf++; kiLaeuft = false;
+    q = ''; genre = ''; year = ''; played = ''; favOnly = false; merkOnly = false; deutschOnly = false;
+    sort = 'name'; order = 'asc';
+    kiTreffer = []; kiBekannt = []; kiLauf++; kiLaeuft = false;
     load();
   }
 
-  const filterAktiv = $derived(!!(q || genre || year || played || favOnly || deutschOnly));
+  const filterAktiv = $derived(!!(q || genre || year || played || favOnly || merkOnly || deutschOnly
+                                   || sort !== 'name' || order !== 'asc'));
 
   const fakten = (m) => [m.year, m.runtime_min ? t('filme.laufzeit', { n: m.runtime_min }) : null,
                          m.rating ? `★ ${m.rating.toFixed(1)}` : null,
@@ -186,14 +219,14 @@
 
   export const snapshot = {
     capture: () => ({
-      q, genre, year, played, favOnly, deutschOnly, sort, order,
+      q, genre, year, played, favOnly, merkOnly, deutschOnly, sort, order,
       scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
     }),
     restore: (s) => {
       if (!s) return;
       ausSchnappschuss = true;
-      q = s.q ?? ''; genre = s.genre ?? ''; year = s.year ?? '';
-      played = s.played ?? ''; favOnly = !!s.favOnly; deutschOnly = !!s.deutschOnly;
+      q = s.q ?? ''; genre = s.genre ?? ''; year = s.year ? String(Math.floor(Number(s.year) / 10) * 10) : '';
+      played = s.played ?? ''; favOnly = !!s.favOnly; merkOnly = !!s.merkOnly; deutschOnly = !!s.deutschOnly;
       sort = s.sort ?? 'name'; order = s.order ?? 'asc';
       starteLadung(s.scrollY ?? 0);
     },
@@ -217,7 +250,9 @@
 
   <div class="kopf">
     <h2>{t('filme.deineFilme')}</h2>
-    <span class="zahl">{loading ? '…' : t('filme.anzahl', { n: movies.length, total })}</span>
+    {#if !kiStattLeere}
+      <span class="zahl">{loading ? '…' : t('filme.anzahl', { n: movies.length, total })}</span>
+    {/if}
   </div>
 
   <!-- Ein Feld statt zwei. Kurze Eingaben filtern die Liste, ganze Saetze
@@ -245,10 +280,10 @@
         <option value={g.name}>{genreName(g.name)} ({g.count})</option>
       {/each}
     </select>
-    <select bind:value={year} onchange={load} aria-label={t('filme.jahr')}>
-      <option value="">{t('filme.alleJahre')}</option>
-      {#each facets.years as y}
-        <option value={y.year}>{y.year}</option>
+    <select bind:value={year} onchange={load} aria-label={t('filme.jahrzehnt')}>
+      <option value="">{t('filme.alleJahrzehnte')}</option>
+      {#each jahrzehnte as j}
+        <option value={String(j.jahrzehnt)}>{t('filme.jahrzehntName', { j: j.jahrzehnt })} ({j.anzahl})</option>
       {/each}
     </select>
     <select bind:value={played} onchange={load} aria-label={t('filme.gesehenStatus')}>
@@ -257,12 +292,16 @@
       <option value="true">{t('filme.nurGesehen')}</option>
     </select>
     <label class="schalter" class:an={favOnly}>
-      <input type="checkbox" bind:checked={favOnly} onchange={load} />
-      <span>♥︎ {t('filme.favoriten')}</span>
+      <input type="checkbox" bind:checked={favOnly} onchange={load} aria-label={t('filme.favoriten')} />
+      <span aria-hidden="true">♥︎ {t('filme.favoriten')}</span>
+    </label>
+    <label class="schalter" class:an={merkOnly}>
+      <input type="checkbox" bind:checked={merkOnly} onchange={load} aria-label={t('filme.merkliste')} />
+      <span aria-hidden="true">{t('filme.merkliste')}</span>
     </label>
     <label class="schalter" class:an={deutschOnly}>
-      <input type="checkbox" bind:checked={deutschOnly} onchange={load} />
-      <span>{t('filme.deutscherTon')}</span>
+      <input type="checkbox" bind:checked={deutschOnly} onchange={load} aria-label={t('filme.deutscherTon')} />
+      <span aria-hidden="true">{t('filme.deutscherTon')}</span>
     </label>
     <select bind:value={sort} aria-label={t('filme.sortierung')}
             onchange={() => { if (sort === 'ai_match' && order === 'asc') order = 'desc'; load(); }}>
@@ -286,17 +325,22 @@
   {#if kiGefragt}
     {#if kiTreffer.length}
       <Row title={t('filme.kiVorschlaege')} level={2}
-           sub={kiLaeuft ? t('filme.kiSuchtNoch') : t('filme.kiPassendZu', { q })}>
+           sub={kiLaeuft ? t('filme.kiSuchtNoch') : (kiHinweis || t('filme.kiPassendZu', { q }))}>
         {#each kiTreffer as r (r.movie_id)}
           <PosterCard
             id={r.movie_id}
             name={r.name}
             href={r.media_type === 'series' ? `/series/${r.movie_id}` : `/movie/${r.movie_id}`}
             facts={[r.year, r.media_type === 'series' ? t('filme.serie') : null].filter(Boolean).join(' · ')}
-            badge={r.relevanz != null ? t('filme.prozent', { n: r.relevanz }) : null}
+            badge={r.relevanz != null ? t(`filme.treffer${stufe(r.relevanz)}`) : null}
           />
         {/each}
       </Row>
+      {#if kiBekannt.length && !kiLaeuft}
+        <p class="bekannt">{t('filme.kennstDuSchon')}
+          {#each kiBekannt as b, i (b.movie_id)}{i ? ', ' : ' '}<a href={b.media_type === 'series' ? `/series/${b.movie_id}` : `/movie/${b.movie_id}`}>{b.name}</a>{/each}
+        </p>
+      {/if}
     {:else if kiLaeuft}
       <p class="hinweis">{t('filme.kiSucht')}</p>
     {/if}
@@ -306,6 +350,11 @@
     <p class="hinweis fehler">{t('filme.fehlerLaden', { fehler: error })}</p>
   {:else if loading}
     <p class="hinweis">{t('filme.ladeFilme')}</p>
+  {:else if kiStattLeere}
+    <!-- Sucht die KI noch, steht ihr Hinweis schon oben — hier dann nichts. -->
+    {#if kiTreffer.length}
+      <p class="hinweis">{t('filme.nurKiTreffer')}</p>
+    {/if}
   {:else if movies.length === 0 && q.trim()}
     <!-- Wer einen Titel sucht, den es nicht gibt, will ihn meistens
          anfragen — Seerr liegt im selben Haus. -->
@@ -413,6 +462,9 @@
   .filter select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
   .schalter {
+    /* border-box: sonst kamen Innenabstand und Rand zur halben Breite dazu,
+       und am Handy stand jeder Schalter allein in seiner Zeile. */
+    box-sizing: border-box;
     display: flex; align-items: center; gap: 7px;
     height: 38px; padding: 0 var(--s-3);
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -460,6 +512,8 @@
   }
 
   .hinweis { color: var(--text-dim); font-style: italic; padding: var(--s-5) 0; }
+  .bekannt { color: var(--text-dim); margin: calc(-1 * var(--s-3)) 0 var(--s-5); }
+  .bekannt a { color: var(--text); }
   .hinweis.fehler { color: var(--danger); font-style: normal; }
 
   .leer { padding: var(--s-7) 0; }

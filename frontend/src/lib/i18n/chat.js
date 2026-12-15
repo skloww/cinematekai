@@ -27,6 +27,15 @@ export default {
 
     platzhalterAntwortet: 'CinematekAI antwortet…',
     platzhalter: 'Frage stellen — Enter zum Senden',
+    platzhalterGruppe: 'Frag für euch — z. B. „Was schauen wir heute?“',
+    gemeinsamMit: 'Gemeinsam mit:',
+    gemeinsamHinweis: 'Gemeinsam schauen: Personen auswählen',
+    mitnehmen: '{name} mitnehmen?',
+    mitNamen: 'mit {namen}',
+    fuerEuch: 'Du fragst für dich und {namen}.',
+    nurFuerMich: 'Nur für mich fragen',
+    platzhalterTouch: 'Frage stellen',
+    gruppeFehler: '{text}',
     nachricht: 'Nachricht',
     senden: 'Nachricht senden',
 
@@ -61,6 +70,15 @@ export default {
 
     platzhalterAntwortet: 'CinematekAI is replying…',
     platzhalter: 'Ask a question — Enter to send',
+    platzhalterGruppe: 'Ask for all of you — e.g. “What shall we watch tonight?”',
+    gemeinsamMit: 'Together with:',
+    gemeinsamHinweis: 'Watch together: pick people',
+    mitnehmen: 'Include {name}?',
+    mitNamen: 'with {namen}',
+    fuerEuch: 'You are asking for yourself and {namen}.',
+    nurFuerMich: 'Ask just for me',
+    platzhalterTouch: 'Ask a question',
+    gruppeFehler: '{text}',
     nachricht: 'Message',
     senden: 'Send message',
 

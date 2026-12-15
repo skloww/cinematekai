@@ -4,22 +4,29 @@
      weiterscrollt, und kann mitteilen, worauf man gerade schaut.
 
      Verlauf und Leitung teilt er sich mit /chat; wer lange Unterhaltungen
-     fuehrt, wechselt ueber den Knopf oben rechts dorthin. */
+     fuehrt, wechselt ueber "Grosser Chat" oben rechts dorthin.
+
+     Seit 12/2026 sitzt er im Layout und hat keinen eigenen runden Knopf
+     mehr: geoeffnet wird er ueber ✦ in der Kopfzeile, auf jeder Seite
+     (lib/chatdock.svelte.js). Der Knopf lag vorher auf den Reihen-Pfeilen. */
   import { askStreaming, loadHistory } from '$lib/chatStream.js';
   import { t } from '$lib/i18n.svelte.js';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import KiText from '$lib/components/KiText.svelte';
+  import { dock } from '$lib/chatdock.svelte.js';
 
-  let { context = null } = $props();   // z. B. "Das gibt Ärger" — was gerade offen ist
+  // Was gerade offen ist, z. B. "Das gibt Ärger" — setzt die jeweilige Seite.
+  const context = $derived(dock.kontext);
+  const open = $derived(dock.offen);
 
-  let open = $state(false);
   let messages = $state([]);
   let input = $state('');
   let busy = $state(false);
   let minimieren = $state(null);
   let loaded = $state(false);
   let box = $state(null);
+  let panel = $state(null);   // das Fenster selbst
   let feld = $state(null);    // Eingabefeld
-  let blase = $state(null);   // die zusammengeklappte Blase
 
   /* Das Modell denkt erst nach und schreibt dann — dieselbe Wartezeit wie auf
      der Chat-Seite. Also hier derselbe ehrliche Hinweis statt eines stummen
@@ -47,30 +54,49 @@
      schreiben. */
   $effect(() => () => { strom?.abort(); uhrStoppen(); });
 
-  async function toggle() {
-    open = !open;
-    if (open) {
-      if (!loaded) {
-        loaded = true;
-        /* Eine Zeile, die beim Neustart des Backends auf 'streaming' stehen
-           geblieben ist, laeuft nicht mehr — das Dock nimmt Antworten nicht
-           wieder auf. Unveraendert uebernommen blinkte ihr Schreibbalken
-           fuer immer weiter und behauptete Arbeit, die niemand tut. */
-        messages = (await loadHistory(20)).map((m) =>
-          m.role === 'assistant' && m.status === 'streaming'
-            ? { ...m, status: 'abgebrochen' }
-            : m);
-      }
-      /* scrollDown wartet auf das DOM-Update — vorher ist das Panel noch
-         inert und das Feld nimmt den Fokus nicht an. */
-      await scrollDown();
-      /* Waehrend einer laufenden Antwort ist das Feld deaktiviert und nimmt
-         den Fokus nicht an — dann auf den Minimieren-Knopf, damit die Tastatur
-         ueberhaupt im Dock landet. */
-      (busy ? minimieren : feld)?.focus();
-    } else {
-      await tick();
-      blase?.focus();
+  function toggle() { dock.offen = !dock.offen; }
+
+  /* Auf- und Zuklappen kommt jetzt auch von aussen (✦ in der Kopfzeile),
+     deshalb haengt das Nachladen und der Fokus an einem Effekt statt am
+     Klick. untrack: nur das Oeffnen selbst soll den Effekt ausloesen. */
+  let warOffen = false;
+  $effect(() => {
+    const jetzt = open;
+    untrack(() => {
+      if (jetzt && !warOffen) geoeffnet();
+      else if (!jetzt && warOffen) geschlossen();
+      warOffen = jetzt;
+    });
+  });
+
+  async function geoeffnet() {
+    if (!loaded) {
+      loaded = true;
+      /* Eine Zeile, die beim Neustart des Backends auf 'streaming' stehen
+         geblieben ist, laeuft nicht mehr — das Dock nimmt Antworten nicht
+         wieder auf. Unveraendert uebernommen blinkte ihr Schreibbalken
+         fuer immer weiter und behauptete Arbeit, die niemand tut. */
+      messages = (await loadHistory(20)).map((m) =>
+        m.role === 'assistant' && m.status === 'streaming'
+          ? { ...m, status: 'abgebrochen' }
+          : m);
+    }
+    /* scrollDown wartet auf das DOM-Update — vorher ist das Panel noch
+       inert und das Feld nimmt den Fokus nicht an. */
+    await scrollDown();
+    /* Waehrend einer laufenden Antwort ist das Feld deaktiviert und nimmt
+       den Fokus nicht an — dann auf den Minimieren-Knopf, damit die Tastatur
+       ueberhaupt im Dock landet. */
+    (busy ? minimieren : feld)?.focus();
+  }
+
+  async function geschlossen() {
+    await tick();
+    /* Nur zurueckholen, wenn der Fokus im Fenster lag — wer mit der Maus
+       woanders hingeklickt hat, soll nicht zurueckgerissen werden. */
+    const fokus = document.activeElement;
+    if (!fokus || fokus === document.body || panel?.contains(fokus)) {
+      dock.ausloeser?.focus?.();
     }
   }
 
@@ -119,6 +145,7 @@
       letzteFrage = text;
     } else {
       messages[last].status = 'complete';
+      messages[last].links = res.links || {};
     }
     busy = false;
     uhrStoppen();
@@ -144,15 +171,13 @@
 <!-- inert statt nur opacity: das zugeklappte Teil war zwar unsichtbar, seine
      Bedienelemente (Vollbild-Link, Minimieren, Feld, Senden) lagen aber
      weiter in der Tab-Reihenfolge. Man tabbte ins Nichts. -->
-<button class="bubble" class:hide={open} inert={open} bind:this={blase}
-        onclick={toggle} aria-label={t('chatdock.oeffnen')}>✦</button>
-
-<div class="pip" class:open inert={!open} aria-hidden={!open}>
+<div class="pip" class:open inert={!open} aria-hidden={!open} bind:this={panel}
+     role="dialog" aria-label={t('chatdock.assistent')}>
   <div class="head">
     <span class="mark" aria-hidden="true">✦</span>
     <span class="name">{t('chatdock.assistent')}</span>
     <a class="expand" href="/chat" title={t('chatdock.vollbild')}
-       aria-label={t('chatdock.vollbild')}>⤢</a>
+       onclick={() => (dock.offen = false)}><span aria-hidden="true">⤢</span> {t('chatdock.grosserChat')}</a>
     <button bind:this={minimieren} onclick={toggle} title={t('chatdock.minimieren')}
             aria-label={t('chatdock.minimieren')}>−</button>
   </div>
@@ -169,9 +194,11 @@
       {#if m.role === 'user'}
         <p class="msg me">{m.content}</p>
       {:else}
-        <p class="msg ai" class:err={m.status === 'error'}>
-          {m.content}{#if m.status === 'streaming'}<span class="caret"></span>{/if}
-        </p>
+        {#if m.status === 'error'}
+          <p class="msg ai err">{m.content}</p>
+        {:else}
+          <div class="msg ai"><KiText text={m.content} streaming={m.status === 'streaming'} links={m.links} /></div>
+        {/if}
         {#if m.status === 'abgebrochen'}
           <p class="abbruch">{t('chatdock.abgebrochen')}</p>
         {/if}
@@ -209,18 +236,6 @@
 </div>
 
 <style>
-  .bubble {
-    position: fixed; right: var(--s-5); bottom: var(--s-5); z-index: 200;
-    width: 60px; height: 60px; border-radius: 50%; border: 0; cursor: pointer;
-    background: var(--accent); color: var(--bg); font-size: 24px;
-    box-shadow: var(--elev-2);
-    transition: transform var(--dur-base) var(--ease),
-                background var(--dur-base) var(--ease),
-                opacity var(--dur-base) var(--ease);
-  }
-  .bubble:hover { transform: scale(1.08); background: var(--gold-bright); }
-  .bubble.hide { opacity: 0; pointer-events: none; transform: scale(0.6); }
-
   .pip {
     position: fixed; right: var(--s-5); bottom: var(--s-5); z-index: 201;
     width: 392px; height: 560px; max-height: calc(100vh - 2 * var(--s-5));
@@ -244,6 +259,10 @@
     background: none; border: 0; color: var(--text-dim); cursor: pointer;
     font-size: 17px; padding: 4px 7px; border-radius: var(--r-sm);
     text-decoration: none; line-height: 1;
+  }
+  .head .expand {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--font-ui); font-size: 13px; min-height: 28px;
   }
   .head button:hover, .head .expand:hover {
     color: var(--text); background: rgba(255, 255, 255, 0.07);
@@ -278,12 +297,11 @@
     color: var(--text-dim); margin-bottom: 6px;
     letter-spacing: 0.06em; text-transform: uppercase;
   }
-  .caret {
-    display: inline-block; width: 7px; height: 1.1em; margin-left: 2px;
-    background: var(--accent); vertical-align: -2px;
-    animation: blink 1s steps(2) infinite;
+  /* Absaetze und Listen setzt KiText selbst. */
+  div.msg.ai { white-space: normal; }
+  div.msg.ai :global(ul), div.msg.ai :global(ol) {
+    font-style: normal; color: var(--text); font-size: 15px;
   }
-  @keyframes blink { 50% { opacity: 0; } }
 
   /* Fest im Quelltext stehende Systemtexte: white-space normal, sonst stuende
      die Einrueckung der Vorlage sichtbar im Fenster. */
@@ -340,7 +358,6 @@
       border-radius: var(--r-lg) var(--r-lg) 0 0;
       padding-bottom: env(safe-area-inset-bottom);
     }
-    .bubble { right: var(--s-4); bottom: calc(var(--s-4) + env(safe-area-inset-bottom)); }
     /* Auf Touch bleibt kein Ziel unter 44px. */
     .retry { min-height: 44px; }
   }

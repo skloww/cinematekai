@@ -1,7 +1,9 @@
 /* Das Suchfeld mit Trefferliste (components/SearchBar.svelte). */
 export default {
   de: {
-    platzhalter: 'Titel suchen oder beschreiben, worauf du Lust hast',
+    // Kurz, sonst war er in der Leiste abgeschnitten ("…worauf du Lu").
+    platzhalter: 'Suchen oder beschreiben …',
+    platzhalterLang: 'Titel suchen oder beschreiben, worauf du Lust hast',
     suche: 'Suche',
     leeren: 'Leeren',
     folgenMitsuchen: 'Einzelne Folgen mitsuchen',
@@ -17,7 +19,8 @@ export default {
     ganzerSatz: 'Beschreib in einem ganzen Satz, worauf du Lust hast — dann sucht die KI mit.',
   },
   en: {
-    platzhalter: "Search titles or describe what you're in the mood for",
+    platzhalter: 'Search or describe …',
+    platzhalterLang: "Search titles or describe what you're in the mood for",
     suche: 'Search',
     leeren: 'Clear',
     folgenMitsuchen: 'Include individual episodes',

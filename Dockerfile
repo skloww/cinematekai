@@ -15,7 +15,13 @@
 # Node 22 (LTS) statt 20: Node 20 bekommt seit Ende April 2026 keine
 # Sicherheitsupdates mehr. Betrifft nur das Bauen - im fertigen Image steckt
 # kein Node.
-FROM node:22-alpine AS oberflaeche
+#
+# --platform=$BUILDPLATFORM: Die Oberflaeche sind am Ende nur HTML-, CSS- und
+# JS-Dateien, fuer jede Plattform dieselben. Diese Stufe laeuft deshalb immer
+# auf der Plattform, auf der gebaut wird - beim Bau fuer arm64 auf einem
+# x86-Rechner also ohne Emulation (die machte npm ci und vite um ein
+# Vielfaches langsamer). Nur Stufe 2 wird fuer die Zielplattform gebaut.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS oberflaeche
 WORKDIR /src
 
 # Erst nur die Paketlisten: solange sie sich nicht aendern, nimmt Docker die
@@ -34,7 +40,9 @@ RUN npm run build
 # ---------------------------------------------------------------------------
 # Stufe 2: Laufzeit
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim
+# Ausdruecklich Debian 13 (trixie): erst dort gibt es QuickJS in der Fassung
+# 2025.04.26, die yt-dlp ohne minutenlange Wartezeiten nutzen kann (siehe unten).
+FROM python:3.12-slim-trixie
 
 WORKDIR /app
 
@@ -42,10 +50,17 @@ WORKDIR /app
 # braucht es nicht: die kompilierten Abhaengigkeiten (numpy, pydantic-core,
 # SQLAlchemy/greenlet, PyYAML, uvloop, httptools, watchfiles, websockets) gibt
 # es fuer Python 3.12 auf x86_64 und aarch64 als fertige Wheels (auf PyPI
-# nachgesehen am 14.10.2026). Faellt ein Bau doch auf das Kompilieren aus dem
-# Quelltext zurueck, hier build-essential wieder ergaenzen.
+# nachgesehen am 14.10.2026, fuer alle installierten Pakete erneut am
+# 09.12.2026). Faellt ein Bau doch auf das Kompilieren aus dem Quelltext
+# zurueck, hier build-essential wieder ergaenzen.
+#
+# quickjs (Programm qjs, etwa 1 MB) nur fuer die Trailer-Clips: yt-dlp braucht
+# fuer YouTube eine JavaScript-Laufzeit. Vorgabe dort ist deno (rund 90 MB);
+# QuickJS ab 2025-04-26 wird ebenso unterstuetzt. yt-dlp selbst steckt nicht
+# im Image, es liegt in data/werkzeuge und wird im Admin-Bereich mit einem
+# Klick aktualisiert (trailerclips.py) - YouTube weist alte Fassungen ab.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl \
+ && apt-get install -y --no-install-recommends curl quickjs \
  && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt ./

@@ -4,6 +4,7 @@
   import { user } from '$lib/auth.svelte.js';
   import { zeitzonen } from '$lib/api.js';
   import { t, datum } from '$lib/i18n.svelte.js';
+  import { nachfragen } from '$lib/rueckfrage.svelte.js';
   import AdminNav from '$lib/components/AdminNav.svelte';
   import KiProtokoll from '$lib/components/KiProtokoll.svelte';
   let users = $state([]);
@@ -47,7 +48,8 @@
   }
 
   async function removeUser(id, name) {
-    if (!confirm(t('admin.entfernenFrage', { name }))) return;
+    if (!(await nachfragen({ titel: t('admin.entfernenTitel'), text: t('admin.entfernenFrage', { name }),
+                             ja: t('admin.entfernenJa') }))) return;
     error = ''; success = '';
     const r = await fetch(`/api/admin/users/${id}`, { method: 'DELETE' });
     if (!r.ok) {

@@ -337,6 +337,17 @@ def setup_jellyfin(body: JellyfinEinrichtenRequest, response: Response):
         sitzungs_cookie_setzen(response, token)
         log.info("Einrichtung: Jellyfin %r (%s) verbunden, Admin %r angelegt",
                  info["server_name"], info["version"], username)
+        # Rechte des Admins gleich abgleichen, wie nach jeder Anmeldung. Ohne
+        # Abgleich sieht ein Konto nichts (sichtbarkeit.py); der Assistent
+        # fragt /auth/me nur einmal, und die Startseite zeigte danach einen
+        # veralteten Hinweis "Abgleich steht aus" samt Neuladen. Scheitert es,
+        # holt /auth/me den Abgleich nach.
+        from sync import sync_watch_state, sync_series_progress
+        for abgleich in (sync_watch_state, sync_series_progress):
+            try:
+                abgleich(user_id)
+            except Exception as e:
+                log.warning("Einrichtung: %s fuer den Admin gescheitert: %s", abgleich.__name__, e)
         return {"ok": True, "server_name": info["server_name"],
                 "display_name": display_name, "is_admin": True}
     finally:
@@ -457,6 +468,7 @@ class TestenRequest(BaseModel):
     model: Optional[str] = None
     fast_model: Optional[str] = None
     bearer: Optional[str] = None
+    api_url: Optional[str] = None          # nur Seerr: Adresse fuer den Server
 
 
 def _formular_abschnitt(body: TestenRequest) -> dict:
@@ -541,6 +553,9 @@ def admin_settings_testen(body: TestenRequest, admin: User = Depends(require_adm
             return _jellyfin_testen(body)
         if body.abschnitt == "tmdb":
             return _tmdb_testen(body)
+        if body.abschnitt == "seerr":
+            import seerr
+            return seerr.verbindung_testen(body.url, body.api_url, body.api_key)
         return {"ok": False, "fehler": _text("kein_test", abschnitt=body.abschnitt)}
     except Exception as e:
         return {"ok": False, "fehler": _fehlertext(e)}
@@ -562,12 +577,53 @@ def admin_jellyfin_nutzer(admin: User = Depends(require_admin)):
 # Vektorspeicher nach, und dieses Modul soll auch ohne (etwa in Tests)
 # importierbar bleiben.
 
+@router.get("/admin/loeschempfehlung")
+def admin_loeschempfehlung(admin: User = Depends(require_admin)):
+    """Titel, die vermutlich niemand mehr braucht - nur in Kategorien, nur
+    was der Admin selbst sehen darf, nie automatisch geloescht (siehe
+    loeschempfehlung.py). Bei jedem Abruf gerechnet."""
+    import loeschempfehlung
+    return loeschempfehlung.berechnen(admin.id)
+
+
+class BehaltenRequest(BaseModel):
+    item_id: str
+
+
+@router.post("/admin/loeschempfehlung/behalten")
+def admin_loeschempfehlung_behalten(body: BehaltenRequest, admin: User = Depends(require_admin)):
+    """Titel aus der Liste nehmen ("Behalten"). Gilt fuer alle Admins."""
+    import loeschempfehlung
+    typ = loeschempfehlung.titel_bekannt(body.item_id) if jellyfin.ist_item_id(body.item_id) else None
+    if typ is None:
+        raise HTTPException(404)
+    loeschempfehlung.behalten(body.item_id, typ)
+    return {"ok": True}
+
+
+@router.delete("/admin/loeschempfehlung/behalten/{item_id}")
+def admin_loeschempfehlung_nicht_behalten(item_id: str, admin: User = Depends(require_admin)):
+    """"Behalten" zuruecknehmen: der Titel kann wieder in der Liste stehen."""
+    import loeschempfehlung
+    loeschempfehlung.nicht_mehr_behalten(item_id)
+    return {"ok": True}
+
+
 @router.get("/admin/ki-protokoll")
 def admin_ki_protokoll(tage: int = Query(30, ge=1, le=180), admin: User = Depends(require_admin)):
     """Auswertung des KI-Protokolls: Erfolgsquote, Dauer, Rueckfall, letzte Fehler
     (siehe ki_protokoll.py). Fuer die Admin-Seite und fuer Reviews."""
     import ki_protokoll
     return ki_protokoll.zusammenfassung(tage)
+
+
+@router.get("/admin/ki-warnung")
+def admin_ki_warnung(admin: User = Depends(require_admin)):
+    """Scheitert das Hauptmodell gerade in Folge? ``{"warnung": null}`` oder
+    die Einzelheiten (ki_protokoll.warnung) fuer den Hinweis oben auf der
+    Admin-Seite."""
+    import ki_protokoll
+    return {"warnung": ki_protokoll.warnung()}
 
 
 @router.get("/admin/einbettung")
@@ -596,3 +652,65 @@ def admin_einbettung_kalibrieren(admin: User = Depends(require_admin)):
         return {"kalibrierung": embeddings.kalibrieren()}
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+# ---------------------------------------------------------------------------
+# Trailer (trailerclips.py): Modus, Stand, yt-dlp installieren/aktualisieren.
+# Den Modus selbst speichert PUT /admin/settings/trailer {"modus": ...}.
+# ---------------------------------------------------------------------------
+
+@router.get("/admin/trailer")
+def admin_trailer(admin: User = Depends(require_admin)):
+    """Modus, Werkzeuge (yt-dlp mit Version und Update), Medienordner und
+    die Zahlen des letzten Laufs - fuer die Karte unter Einstellungen.
+    Fragt nichts im Netz ab."""
+    import trailerclips
+    return trailerclips.status()
+
+
+@router.get("/admin/trailer/hinweis")
+def admin_trailer_hinweis(admin: User = Depends(require_admin)):
+    """Hinweis oben auf den Admin-Seiten: yt-dlp fehlt, ist veraltet, oder
+    YouTube sperrt gerade. ``{"hinweis": null}``, wenn alles passt oder der
+    Modus nicht "create" ist. Fragt GitHub nicht (das tut der Lauf)."""
+    import trailerclips
+    return {"hinweis": trailerclips.hinweis()}
+
+
+@router.post("/admin/trailer/ytdlp")
+def admin_trailer_ytdlp(admin: User = Depends(require_admin)):
+    """yt-dlp installieren oder auf die neueste Fassung bringen (ein Klick).
+    Laedt nur von den offiziellen GitHub-Releases und prueft die Pruefsumme.
+    Nur im Modus "create" (sonst 409) - in den anderen laedt die App nichts."""
+    import trailerclips
+    try:
+        erg = trailerclips.ytdlp_installieren()
+    except trailerclips.FalscherModus as e:
+        raise HTTPException(409, str(e))
+    except trailerclips.WerkzeugFehler as e:
+        raise HTTPException(502, str(e))
+    log.info("Admin %s: yt-dlp %s eingesetzt", admin.id, erg.get("version"))
+    return {**erg, "status": trailerclips.status()}
+
+
+@router.post("/admin/trailer/ytdlp/zurueck")
+def admin_trailer_ytdlp_zurueck(admin: User = Depends(require_admin)):
+    """Zur vorigen yt-dlp-Fassung zurueck (falls die neue Probleme macht).
+    Nur im Modus "create" (sonst 409)."""
+    import trailerclips
+    try:
+        erg = trailerclips.ytdlp_zurueck()
+    except trailerclips.WerkzeugFehler as e:
+        raise HTTPException(409, str(e))
+    return {**erg, "status": trailerclips.status()}
+
+
+@router.post("/admin/trailer/pruefen")
+def admin_trailer_pruefen(admin: User = Depends(require_admin)):
+    """Jetzt bei GitHub nachsehen, ob es eine neue yt-dlp-Fassung gibt.
+    Nur im Modus "create" (sonst 409)."""
+    import trailerclips
+    try:
+        return trailerclips.pruefen()
+    except trailerclips.FalscherModus as e:
+        raise HTTPException(409, str(e))

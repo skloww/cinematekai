@@ -1,6 +1,31 @@
-fastapi==0.115.0
-uvicorn[standard]==0.32.0
+# fastapi 0.115.0 zog starlette 0.38.6 nach; dazu gibt es inzwischen sieben
+# Sicherheitsmeldungen (Formulare, Host-Kopf, StaticFiles unter Windows,
+# HTTPEndpoint). Keine war hier erreichbar - kein Endpunkt liest Formulare,
+# nichts prueft request.url, StaticFiles und HTTPEndpoint kommen nicht vor -,
+# aktualisiert wurde trotzdem (11/2026).
+fastapi==0.162.0
+# fastapi 0.162 zieht zwei Pakete neu nach: opentelemetry-api (nur die
+# Schnittstelle, ohne SDK und Exporter - main.py schaltet die Telemetrie
+# trotzdem ausdruecklich ab) und annotated-doc. Fest, damit nicht jeder Bau
+# die gerade neueste Version nimmt; Versionen wie beim Update (11/2026).
+opentelemetry-api==1.45.1
+annotated-doc==0.0.5
+# starlette steht seitdem selbst hier: fastapi begrenzt es nicht mehr nach
+# oben, ohne Nummer naehme jeder Bau die gerade neueste Version.
+starlette==1.10.0
+# uvicorn mit starlette 1.x mindestens 0.54: 0.32 meldete ASGI-Spec 2.4, warf
+# nach einem Verbindungsabbruch aber nicht. Starlette 1.x hoerte dann nicht
+# mehr auf den Abbruch - abgebrochene Chat-Stroeme liefen bis zu 600 s weiter,
+# Trailer wurden bis zum Ende gelesen. 0.54 meldet 2.3, dann lauscht
+# Starlette selbst (Test: tests_120/test_abbruch.py).
+uvicorn[standard]==0.54.0
 httpx==0.27.2
+# Anthropics offizielles SDK fuer Claude (claude_anbieter.py). Geladen wird es
+# erst, wenn Claude als Modell eingetragen ist. 2.x spricht API-Version
+# 2026-10-21. Zieht httpx2/httpcore2 (eigene Pakete, unabhaengig von httpx
+# oben), jiter, docstring-parser und truststore nach; alle mit Raedern fuer
+# amd64 und arm64 (geprueft 12/2026).
+anthropic==2.18.0
 sqlmodel==0.0.22
 pyyaml==6.0.2
 apscheduler==3.10.4
@@ -30,3 +55,7 @@ pytz
 # gar keine Zone, und settings.py lehnt dann jede Zeitzone als unbekannt ab.
 # Nur ASCII in dieser Datei: pip liest sie je nach System nicht als UTF-8.
 tzdata
+# ffmpeg fuer die Trailer-Clips (trailerclips.py): das Paket bringt ein fertiges,
+# statisch gebautes ffmpeg fuer x86_64 und aarch64 mit (mit libx264). Das
+# ffmpeg aus Debian zoege ein Vielfaches an Bibliotheken nach.
+imageio-ffmpeg==0.8.2

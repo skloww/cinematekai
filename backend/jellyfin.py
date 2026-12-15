@@ -13,7 +13,7 @@ macht daraus eine 503 mit Verweis auf /setup — sonst ginge eine Anfrage an
 from datetime import datetime
 from typing import Iterable, Optional
 from urllib.parse import quote, urlparse
-import httpx, logging, os, re, uuid
+import httpx, logging, os, re, time, uuid
 
 import config
 import settings
@@ -508,6 +508,7 @@ def normalize_series(item: dict) -> dict:
         "episode_count": int(item.get("RecursiveItemCount") or 0),
         "status": status,
         "tmdb_id": (item.get("ProviderIds") or {}).get("Tmdb") or None,
+        "tvdb_id": (item.get("ProviderIds") or {}).get("Tvdb") or None,
         "date_added": _parse_dt(item.get("DateCreated")),
     }
     # Eine Serie ist in Jellyfin ein Ordner ohne eigene Mediendatei und liefert
@@ -585,7 +586,7 @@ def fetch_series_episodes(series_id: str, jf_user_id: Optional[str] = None,
     """
     user = jf_user_id or _bib_nutzer()
     url = f"{_url()}/Shows/{_id_pfad(series_id)}/Episodes"
-    felder = "Overview,RunTimeTicks,UserData"
+    felder = "Overview,RunTimeTicks,UserData,DateCreated"
     if mit_streams:
         felder += ",MediaStreams"
     params = {
@@ -643,6 +644,100 @@ def set_rating(jf_user_id: str, item_id: str, rating: Optional[float]) -> None:
                        params={"userId": jf_user_id},
                        json={"Rating": rating, "Likes": rating >= 5})
         r.raise_for_status()
+
+
+def _gleiche_id(a, b) -> bool:
+    return str(a or "").replace("-", "").lower() == str(b or "").replace("-", "").lower()
+
+
+def nutzerdaten(jf_user_id: str, item_id: str) -> Optional[dict]:
+    """``UserData`` eines Films fuer ein Konto, frisch aus Jellyfin - oder
+    None, wenn Jellyfin dem Konto den Film nicht zeigt.
+
+    Dieselbe Abfrage wie der Sync (``/Items`` mit ?userId=), nur fuer eine
+    ID: Jellyfin wendet dabei die Rechte des Kontos selbst an
+    (Bibliotheksfreigaben, Altersgrenze, gesperrte Tags). Gebraucht vor dem
+    Markieren als gesehen (gemeinsam_gesehen.py), damit nichts auf einem
+    veralteten lokalen Stand geschrieben wird.
+    """
+    params = {
+        "userId": jf_user_id,
+        "Ids": item_id,
+        "IncludeItemTypes": "Movie",
+        "Recursive": "true",
+        "Fields": "UserData",
+        "EnableImages": "false",
+    }
+    with httpx.Client(timeout=15.0, headers=_headers()) as c:
+        r = c.get(_items_url(), params=params)
+        r.raise_for_status()
+        for it in r.json().get("Items") or []:
+            if _gleiche_id(it.get("Id"), item_id):
+                return it.get("UserData") or {}
+    return None
+
+
+def als_gesehen_markieren(jf_user_id: str, item_id: str, zeitpunkt: datetime) -> dict:
+    """Film fuer ein Konto als gesehen markieren, mit Datum (UTC, ohne
+    Zeitzone uebergeben). Gibt den neuen ``UserData``-Stand zurueck.
+
+    Endpunkt: ``POST /UserPlayedItems/{itemId}?userId=&datePlayed=`` (bis
+    10.11 /Users/{userId}/PlayedItems/{itemId}). Jellyfin setzt damit
+    Played, zaehlt PlayCount hoch, setzt LastPlayedDate auf das Datum und die
+    Position auf 0, und antwortet mit dem neuen Stand.
+    """
+    url = f"{_url()}/UserPlayedItems/{_id_pfad(item_id)}"
+    datum = zeitpunkt.replace(tzinfo=None, microsecond=0).isoformat() + ".000Z"
+    with httpx.Client(timeout=15.0, headers=_headers()) as c:
+        r = c.post(url, params={"userId": jf_user_id, "datePlayed": datum})
+        r.raise_for_status()
+        try:
+            daten = r.json() if r.content else None
+        except ValueError:
+            daten = None
+    if isinstance(daten, dict) and "Played" in daten:
+        return daten
+    # Ohne verwertbare Antwort: den Stand nachlesen statt ihn zu raten.
+    return nutzerdaten(jf_user_id, item_id) or {}
+
+
+def gesehen_zuruecknehmen(jf_user_id: str, item_id: str, vorher: dict) -> None:
+    """Markierung zuruecknehmen und den Stand davor wiederherstellen.
+
+    ``DELETE /UserPlayedItems/{itemId}?userId=`` setzt Played, PlayCount,
+    Position und LastPlayedDate zurueck. Hatte der Film vorher schon einen
+    Zaehler, eine Position (angefangen) oder ein Datum, schreibt
+    ``POST /UserItems/{itemId}/UserData`` sie danach zurueck - dieselbe Route
+    wie set_rating; Jellyfin uebernimmt dort nur die angegebenen Felder.
+    ``vorher``: {"play_count", "position", "last_played"} wie in
+    gemeinsam_gesehen._stand.
+    """
+    with httpx.Client(timeout=15.0, headers=_headers()) as c:
+        r = c.delete(f"{_url()}/UserPlayedItems/{_id_pfad(item_id)}", params={"userId": jf_user_id})
+        r.raise_for_status()
+        daten = {}
+        if int(vorher.get("play_count") or 0) > 0:
+            daten["PlayCount"] = int(vorher["play_count"])
+        if int(vorher.get("position") or 0) > 0:
+            daten["PlaybackPositionTicks"] = int(vorher["position"])
+        if vorher.get("last_played"):
+            daten["LastPlayedDate"] = vorher["last_played"]
+        if daten:
+            daten["Played"] = False
+            # Nach dem DELETE ist der alte Stand (Zaehler, Position, Datum) in
+            # Jellyfin schon weg - ein einzelner Aussetzer hier loeschte echten
+            # Verlauf. Deshalb ein paar Versuche mit kurzer Pause.
+            for versuch in range(3):
+                try:
+                    r = c.post(f"{_url()}/UserItems/{_id_pfad(item_id)}/UserData",
+                               params={"userId": jf_user_id}, json=daten)
+                    r.raise_for_status()
+                    break
+                except httpx.HTTPError:
+                    if versuch == 2:
+                        log.error("Gemeinsam gesehen: alter Stand fuer %s nicht wiederhergestellt", item_id)
+                        raise
+                    time.sleep(1.0 + versuch)
 
 
 def fetch_user_items(jf_user_id: str, _jf_access_token: str = "") -> list[dict]:
@@ -1024,11 +1119,12 @@ def open_image(item_id: str, image_type: str = "Primary",
     return ctype, body()
 
 
-# Die Bibliothek legt Trailer als "<Filmordner>/backdrops/trailer.mp4" ab.
-# Jellyfin indexiert sie nicht — "backdrops" ist dort fuer Bilder reserviert,
-# deshalb steht LocalTrailerCount ueberall auf 0 und die Dateien tauchen in
-# keiner Item-Abfrage auf. Gefunden werden sie darum ueber den Dateipfad des
-# Films, den Jellyfin mitliefert.
+# Die Trailer-Clips liegen als "<Filmordner>/backdrops/trailer.mp4" neben dem
+# Film (bei Serien im Serienordner); trailerclips.py legt sie dort an. Jellyfin
+# fuehrt sie als Theme-Video (HasThemeVideo, /Items/{id}/ThemeVideos; geprueft
+# an Jellyfin 12.4: alle 325 Clips erkannt), nicht als Trailer -
+# LocalTrailerCount bleibt 0. CinematekAI findet sie ueber den Dateipfad, den
+# Jellyfin mitliefert (medienpfad.py bildet ihn auf den eigenen Container ab).
 TRAILER_UNTERORDNER = "backdrops"
 TRAILER_DATEI = "trailer.mp4"
 
@@ -1061,14 +1157,48 @@ def trailer_pfad(item_id: str, medien_wurzel: str = "/media") -> Optional[str]:
     if not pfad:
         return None
 
+    import medienpfad
     wurzel = os.path.realpath(medien_wurzel)
-    kandidat = os.path.realpath(
-        os.path.join(os.path.dirname(pfad), TRAILER_UNTERORDNER, TRAILER_DATEI)
-    )
+    hier = medienpfad.lokal(pfad, medien_wurzel)
+    if not hier:
+        return None
+    # Filme: Pfad der Datei -> ihr Ordner; Serien: der Pfad ist der Ordner.
+    ordner = hier if os.path.isdir(hier) else os.path.dirname(hier)
+    kandidat = os.path.realpath(os.path.join(ordner, TRAILER_UNTERORDNER, TRAILER_DATEI))
     if os.path.commonpath([wurzel, kandidat]) != wurzel:
         log.warning("Trailer-Pfad ausserhalb der Medienwurzel: %s", kandidat)
         return None
     return kandidat if os.path.isfile(kandidat) else None
+
+
+def fetch_trailer_items() -> list[dict]:
+    """Filme und Serien mit allem, was trailerclips.py braucht: Dateipfad,
+    Trailer-Links aus Jellyfin (RemoteTrailers), TMDB-ID, Originaltitel.
+
+    ``CollapseBoxSetItems=false``: sonst fasst Jellyfin die Filme einer Reihe
+    je nach Bibliothek zu einer Sammlung zusammen, und die Einzelfilme fehlen."""
+    params = {
+        "userId": _bib_nutzer(),
+        "IncludeItemTypes": "Movie,Series",
+        "Recursive": "true",
+        "CollapseBoxSetItems": "false",
+        "Fields": "Path,RemoteTrailers,ProviderIds,OriginalTitle",
+        "EnableImages": "false",
+        "Limit": 20000,
+    }
+    with httpx.Client(timeout=90.0, headers=_headers()) as c:
+        r = c.get(_items_url(), params=params)
+        r.raise_for_status()
+        return [i for i in r.json().get("Items", []) if i.get("Type") in ("Movie", "Series")]
+
+
+def bibliothek_aktualisieren() -> None:
+    """Jellyfin die Bibliotheken neu einlesen lassen (``POST /Library/Refresh``),
+    damit neue Trailer-Clips (trailerclips.py) als Theme-Videos erscheinen.
+    Aendert nichts an den Medien; Jellyfin sucht nur nach neuen Dateien."""
+    with httpx.Client(timeout=30.0, headers=_headers()) as c:
+        r = c.post(f"{_url()}/Library/Refresh")
+        r.raise_for_status()
 
 
 def web_deep_link(item_id: str) -> str:

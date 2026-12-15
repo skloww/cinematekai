@@ -21,6 +21,10 @@
   let offen = $state(false);
   let titel = $state([]);
   let stimmung = $state([]);
+  /* Hinweis zur KI-Liste, wenn sie nicht genau trifft: "ungefaehr" (nichts
+     ueber der Schwelle) oder "nach Geschmack" (die Anfrage schloss nur aus).
+     Text kommt fertig aus dem Backend (by_mood). */
+  let kiHinweis = $state('');
   let laedt = $state(false);
   let kiLaeuft = $state(false);
   let feld = $state(null);
@@ -74,7 +78,7 @@
   function verwerfen() {
     clearTimeout(timer);
     lauf++;
-    titel = []; stimmung = [];
+    titel = []; stimmung = []; kiHinweis = '';
     laedt = false; kiLaeuft = false;
     aktiv = -1; offen = false;
   }
@@ -86,7 +90,7 @@
   async function suche(text) {
     const meins = ++lauf;
     laedt = true;
-    stimmung = [];
+    stimmung = []; kiHinweis = '';
     aktiv = -1;
 
     const d = await hole(`/api/movies?q=${encodeURIComponent(text)}&limit=12`);
@@ -101,6 +105,7 @@
         `/api/recommendations/mood?q=${encodeURIComponent(text)}&k=12${zusatz}`);
       if (meins !== lauf) return;
       stimmung = m?.results ?? [];
+      kiHinweis = (m?.ungefaehr || m?.nach_profil) ? (m.hinweis || '') : '';
       kiLaeuft = false;
     }
   }
@@ -158,6 +163,17 @@
       const ziel = zeilen[aktiv];
       schliessen();
       goto(ziel);
+      return;
+    }
+    /* Enter ohne angesteuerte Zeile: alle Treffer auf der Filmseite (deren
+       Suche zeigt bei einer Beschreibung oben die Vorschlaege der KI). Bis
+       12/2026 tat Enter hier gar nichts. */
+    if (e.key === 'Enter') {
+      const text = q.trim();
+      if (!text) return;
+      e.preventDefault();
+      schliessen();
+      goto(`/movies?q=${encodeURIComponent(text)}`);
     }
   }
 
@@ -180,7 +196,7 @@
     <span class="lupe" aria-hidden="true">⌕</span>
     <input bind:this={feld} bind:value={q} oninput={tippen} onkeydown={taste}
            type="search" placeholder={placeholder ?? t('suche.platzhalter')}
-           aria-label={t('suche.suche')}
+           aria-label={t('suche.suche')} title={t('suche.platzhalterLang')}
            role="combobox" aria-expanded={offen}
            aria-controls={offen ? listeId : undefined}
            aria-autocomplete="list" autocomplete="off"
@@ -235,6 +251,7 @@
             {#if kiLaeuft}<span class="punkte">{t('suche.denktNach')}</span>{/if}
           </p>
           {#if kiTreffer.length}
+            {#if kiHinweis}<p class="hinweis leise" role="presentation">{kiHinweis}</p>{/if}
             <div class="treffer" role="presentation">
               {#each kiTreffer as r, i (r.movie_id)}
                 {@const idx = titelTreffer.length + i}
@@ -277,7 +294,9 @@
     display: flex; align-items: center; gap: var(--s-3);
     /* Mitwachsend statt fest 340 px: auf Laptop-Breiten (900-1300 px) schob
        das feste Feld Benutzername und Abmelden aus dem Fenster. */
-    width: clamp(160px, 18vw, 340px); height: 40px; padding: 0 var(--s-4);
+    /* Untergrenze 200px, ab 22vw: der kurze Platzhalter passt so ab 1100px
+       ganz hinein (vorher war er bei 1200px abgeschnitten). */
+    width: clamp(200px, 22vw, 340px); height: 40px; padding: 0 var(--s-4);
     border-radius: var(--r-full);
     background: rgba(255, 255, 255, 0.05);
     border: 1px solid transparent; cursor: text;
@@ -299,6 +318,7 @@
   .feld input::placeholder { color: var(--text-dim); }
   .feld input::-webkit-search-cancel-button { display: none; }
   kbd {
+    flex: none;
     font-size: 11px; color: var(--text-dim); font-family: var(--font-ui);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: var(--r-sm); padding: 2px 6px;
@@ -373,7 +393,15 @@
     background: none; border: 0; cursor: default;
   }
 
-  @media (max-width: 820px) {
+  /* 900px wie das Klappmenue der Leiste (+layout.svelte): darunter steht die
+     Suche dort in voller Breite. Mit 820px blieb sie zwischen 821 und 900px
+     ein schmales Feld in einer sonst breiten Spalte. */
+  /* Die Taste "/" gibt es am Handy nicht; im Menue war der Hinweis
+     ausserdem rechts abgeschnitten. */
+  @media (max-width: 900px), (pointer: coarse) {
+    kbd { display: none; }
+  }
+  @media (max-width: 900px) {
     .feld, .feld:focus-within { width: 100%; }
     .panel { width: calc(100vw - 2 * var(--s-4)); right: auto; left: 0; }
   }

@@ -15,6 +15,7 @@
      Schritt 1 ist man angemeldet, die Links fuehrten aber auf leere Seiten
      und aus dem Assistenten heraus. Nach Schritt 1 gilt CinematekAI als
      eingerichtet; deshalb leitet hier nichts automatisch weg. */
+  import Wortmarke from '$lib/components/Wortmarke.svelte';
   import { onMount, onDestroy, tick } from 'svelte';
   import { user, fetchMe } from '$lib/auth.svelte.js';
   import { api, adresse, zeitzonen, appInfoVergessen } from '$lib/api.js';
@@ -428,7 +429,7 @@
   <div class="rahmen">
     <div class="sprache"><SprachWahl /></div>
     <header class="kopf">
-      <img src="/cinematek_banner.png" alt="CinematekAI" class="banner" />
+      <Wortmarke />
       <h1>{t('setup.titel')}</h1>
     </header>
 
@@ -831,7 +832,6 @@
      Schirmen nie ueber dem Banner. */
   .sprache { display: flex; justify-content: flex-end; margin-bottom: var(--s-2); }
   .kopf { text-align: center; margin-bottom: var(--s-5); }
-  .banner { display: block; width: 100%; max-width: 260px; height: auto; margin: 0 auto var(--s-2); }
   .kopf h1 {
     margin: 0;
     font-size: 15px;
@@ -1053,7 +1053,6 @@
 
   @media (max-width: 560px) {
     .setup { padding-top: var(--s-4); }
-    .banner { max-width: 200px; }
     /* Auf dem Handy nur die Punkte; welcher Schritt es ist, sagt die Karte
        ("Schritt 2 von 5" und die Ueberschrift). */
     .name {

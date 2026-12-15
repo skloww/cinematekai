@@ -1,16 +1,19 @@
 <script>
   /* Unternavigation des Admin-Bereichs. Eine eigene Komponente, weil sie auf
-     beiden Admin-Seiten genau gleich aussehen muss — stuende sie zweimal im
+     allen Admin-Seiten genau gleich aussehen muss — stuende sie zweimal im
      Markup, liefe sie beim naechsten Umbau auseinander.
      aria-current statt nur einer Farbe: ein Screenreader sagt dann, auf
-     welcher der beiden Seiten man gerade ist. */
+     welcher Seite man gerade ist. */
   import { page } from '$app/stores';
   import { t } from '$lib/i18n.svelte.js';
+  import KiWarnung from '$lib/components/KiWarnung.svelte';
+  import TrailerHinweis from '$lib/components/TrailerHinweis.svelte';
 
   // $derived, damit die Beschriftungen beim Sprachwechsel mitgehen.
   const BEREICHE = $derived([
     { href: '/admin', text: t('layout.adminBenutzerJobs') },
     { href: '/admin/einstellungen', text: t('layout.adminEinstellungen') },
+    { href: '/admin/aufraeumen', text: t('layout.adminAufraeumen') },
   ]);
 </script>
 
@@ -20,6 +23,8 @@
     <a href={b.href} class:aktiv aria-current={aktiv ? 'page' : undefined}>{b.text}</a>
   {/each}
 </nav>
+<KiWarnung />
+<TrailerHinweis />
 
 <style>
   .unter {
@@ -27,8 +32,8 @@
     gap: var(--s-1);
     border-bottom: 1px solid var(--border);
     margin: 0 0 var(--s-5);
-    /* Zwei kurze Eintraege passen auch auf 320px; falls nicht, umbrechen
-       statt die Seite seitlich scrollen zu lassen. */
+    /* Drei kurze Eintraege; passen sie nicht in eine Zeile (320px),
+       umbrechen statt die Seite seitlich scrollen zu lassen. */
     flex-wrap: wrap;
   }
   a {

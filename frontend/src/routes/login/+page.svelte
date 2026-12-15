@@ -1,4 +1,5 @@
 <script>
+  import Wortmarke from '$lib/components/Wortmarke.svelte';
   import { goto } from '$app/navigation';
   import { fetchMe } from '$lib/auth.svelte.js';
   import { t, sprache, sprachWaehlen } from '$lib/i18n.svelte.js';
@@ -35,7 +36,8 @@
         await sprachWaehlen(sprache.code, { beimNutzer: true });
       }
       await fetchMe();
-      goto('/');
+      // replaceState: "Zurueck" fuehrt danach nicht wieder aufs Anmeldeformular.
+      goto('/', { replaceState: true });
     } catch {
       error = t('allgemein.keineVerbindung');
     } finally {
@@ -44,10 +46,14 @@
   }
 </script>
 
+<!-- Ohne eigenen Titel behielt der Tab nach dem Abmelden den der vorigen
+     Seite, etwa „Gemeinsam schauen — CinematekAI“. -->
+<svelte:head><title>{t('login.seitentitel')}</title></svelte:head>
+
 <div class="login-page">
   <div class="login-card">
     <div class="sprache"><SprachWahl kompakt /></div>
-    <img src="/cinematek_banner.png" alt="CinematekAI" class="banner" />
+    <Wortmarke />
     <p class="subtitle">{t('login.untertitel')}</p>
     <form onsubmit={submit}>
       <input type="text" placeholder={t('login.benutzername')} bind:value={username} required autocomplete="username" />
@@ -77,10 +83,6 @@
   .sprache {
     display: flex; justify-content: flex-end;
     margin: -16px -12px 4px 0;
-  }
-  .banner {
-    display: block; width: 100%; max-width: 280px;
-    margin: 0 auto 10px; height: auto;
   }
   .subtitle {
     color: var(--text-muted); font-size: 13px;
@@ -113,6 +115,5 @@
   @media (max-width: 720px) {
     .login-card { padding: 28px 22px; }
     .sprache { margin: -10px -8px 4px 0; }
-    .banner { max-width: 240px; }
   }
 </style>

@@ -1,11 +1,12 @@
 """CinematekAI sync — library + per-user watch state."""
 import logging
+from collections import Counter
 from datetime import datetime
 from sqlmodel import select
 from datetime import timedelta
 from database import (
     Movie, Series, SeriesProgress, Episode, Collection, WatchState, SyncState,
-    User, get_session,
+    Staffel, StaffelStand, User, get_session,
 )
 from jellyfin import (
     fetch_all_movies, normalize, extract_user_data,
@@ -202,6 +203,10 @@ def sync_series_library() -> dict:
                 ).all():
                     s.delete(sp)
                     removed_progress += 1
+                # Staffeln und Sehstand je Staffel (fuer "Aufraeumen") mit.
+                for tabelle in (Staffel, StaffelStand):
+                    for zeile in s.exec(select(tabelle).where(tabelle.series_id == ser.id)).all():
+                        s.delete(zeile)
                 s.delete(ser)
                 removed += 1
         if removed_eps or removed_progress:
@@ -281,10 +286,91 @@ def sync_episodes_for_series(series_id: str) -> dict:
             if ser is not None:
                 ser.audio_languages, ser.subtitle_languages = sprachen
                 ser.updated_at = datetime.utcnow()
+
+        # ---- Staffeln mit Dateien (fuer "Aufraeumen") ----
+        staffeln = _staffeln_aus_folgen(items)
+        for alt in s.exec(select(Staffel).where(Staffel.series_id == series_id)).all():
+            if alt.season not in staffeln:
+                s.delete(alt)
+        for nr, werte in staffeln.items():
+            zeile = s.get(Staffel, (series_id, nr)) or Staffel(series_id=series_id, season=nr)
+            for k, v in werte.items():
+                setattr(zeile, k, v)
+            zeile.updated_at = datetime.utcnow()
+            s.add(zeile)
         s.commit()
     return {"series_id": series_id, "added": added, "updated": updated,
             "removed": removed, "total": len(seen_ids),
             "sprachen": (sprachen or ("", ""))[0]}
+
+
+def _mit_datei(folge: dict) -> bool:
+    """Folge liegt als Datei vor. Jellyfin listet fehlende Folgen als
+    Platzhalter (LocationType "Virtual") - die lassen sich weder schauen noch
+    loeschen."""
+    return folge.get("LocationType") != "Virtual"
+
+
+def _regulaere_staffel(folge: dict) -> int | None:
+    """Staffelnummer ab 1; Specials (Staffel 0) und Folgen ohne Nummer: None."""
+    nr = folge.get("ParentIndexNumber")
+    return nr if isinstance(nr, int) and nr >= 1 else None
+
+
+def _staffeln_aus_folgen(items: list[dict]) -> dict[int, dict]:
+    """Je regulaerer Staffel mit Dateien: Jellyfin-ID, Folgen, Laufzeit und
+    wann die juengste Folge dazukam (fuer die Schonfrist in "Aufraeumen")."""
+    out: dict[int, dict] = {}
+    ids: dict[int, Counter] = {}
+    for it in items:
+        nr = _regulaere_staffel(it)
+        if nr is None or not _mit_datei(it):
+            continue
+        st = out.setdefault(nr, {"season_id": None, "folgen": 0, "laufzeit_min": 0, "hinzugefuegt": None})
+        if it.get("SeasonId"):
+            ids.setdefault(nr, Counter())[it["SeasonId"]] += 1
+        st["folgen"] += 1
+        ticks = it.get("RunTimeTicks") or 0
+        st["laufzeit_min"] += int(ticks / 10_000_000 / 60) if ticks else 0
+        dazu = _parse_jf_dt(it.get("DateCreated"))
+        if dazu is not None and (st["hinzugefuegt"] is None or dazu > st["hinzugefuegt"]):
+            st["hinzugefuegt"] = dazu
+    # Staffel-ID: die haeufigste unter ihren Folgen. Eine Folge im falschen
+    # Ordner (Datei "S03E01" im Ordner "Season 2") traegt die ID der anderen
+    # Staffel - zwei Nummern mit derselben ID darf es nicht geben (Aufraeumen
+    # nutzt sie als Schluessel und fuer "Behalten"). Die ID bekommt die
+    # Staffel, bei der sie am haeufigsten vorkommt; die andere bleibt ohne ID
+    # und wird nicht vorgeschlagen.
+    gewaehlt = {nr: z.most_common(1)[0] for nr, z in ids.items()}
+    besitzer: dict[str, int] = {}
+    for nr, (sid, n) in gewaehlt.items():
+        if sid not in besitzer or n > gewaehlt[besitzer[sid]][1]:
+            besitzer[sid] = nr
+    for nr, st in out.items():
+        g = gewaehlt.get(nr)
+        st["season_id"] = g[0] if g and besitzer[g[0]] == nr else None
+        st["laufzeit_min"] = st["laufzeit_min"] or None
+    return out
+
+
+def _staffel_stand(folgen: list[dict]) -> dict[int, dict]:
+    """Sehstand einer Person je regulaerer Staffel mit Dateien."""
+    out: dict[int, dict] = {}
+    for it in folgen:
+        nr = _regulaere_staffel(it)
+        if nr is None or not _mit_datei(it):
+            continue
+        st = out.setdefault(nr, {"folgen": 0, "gesehen": 0, "gesehen_ohne_datum": False, "zuletzt": None})
+        st["folgen"] += 1
+        ud = it.get("UserData") or {}
+        zuletzt = _parse_jf_dt(ud.get("LastPlayedDate"))
+        if ud.get("Played"):
+            st["gesehen"] += 1
+            if zuletzt is None:
+                st["gesehen_ohne_datum"] = True
+        if zuletzt is not None and (st["zuletzt"] is None or zuletzt > st["zuletzt"]):
+            st["zuletzt"] = zuletzt
+    return out
 
 
 def _serien_sprachen(episoden: list[dict]) -> tuple[str, str] | None:
@@ -368,6 +454,16 @@ def recount_series_episodes() -> dict:
     return result
 
 
+def _zeit_vergleichbar(t):
+    """Zeitpunkt fuer den Vergleich "hat sich etwas geaendert": ohne Zeitzone
+    und auf die Sekunde. Jellyfin liefert die Zeit mit Zeitzone (jellyfin.
+    _parse_dt), die Datenbank gibt sie ohne zurueck - direkt verglichen waeren
+    beide nie gleich, und jeder Sync verwuerfe die Chat-Antworten."""
+    if t is None:
+        return None
+    return t.replace(tzinfo=None, microsecond=0)
+
+
 def _parse_jf_dt(s):
     if not s:
         return None
@@ -400,7 +496,10 @@ def sync_series_progress(user_id: int) -> dict:
     # gesperrte Tags selbst an) - also genau die sichtbare Menge. Gespeichert
     # wird sie vor dem Rest, damit ein spaeterer Fehler (NextUp, Folgen) die
     # Rechte nicht auf dem alten Stand laesst.
-    sichtbarkeit.speichern(user_id, sichtbarkeit.SERIE, [it.get("Id") for it in raw_series])
+    if sichtbarkeit.speichern(user_id, sichtbarkeit.SERIE,
+                              [it.get("Id") for it in raw_series]).get("konto_fehlt"):
+        # Konto waehrend des Abrufs entfernt: nichts mehr dafuer schreiben.
+        return {"error": "user not found"}
     next_up = fetch_user_next_up(jf_user_id)
 
     with get_session() as s:
@@ -412,6 +511,9 @@ def sync_series_progress(user_id: int) -> dict:
     # „Weiter oder weg?"-Schwelle (<= 3 gesehene Folgen) auf falscher Basis
     # entschied. Kostet rund 25 Abrufe je Nutzer und Nacht.
     counts: dict[str, tuple[int, int]] = {}
+    # Dieselben Folgen, je Staffel gezaehlt (fuer "Aufraeumen"). Nur Serien,
+    # deren Abruf geklappt hat - sonst bleibt der alte Stand stehen.
+    staffel_staende: dict[str, dict[int, dict]] = {}
     for it in raw_series:
         sid = it.get("Id")
         if not sid or sid not in known_series:
@@ -424,13 +526,20 @@ def sync_series_progress(user_id: int) -> dict:
         regular = [e for e in eps if (e.get("ParentIndexNumber") or 0) != 0]
         watched = sum(1 for e in regular if (e.get("UserData") or {}).get("Played"))
         counts[sid] = (len(regular), watched)
+        staffel_staende[sid] = _staffel_stand(eps)
 
     cutoff = datetime.utcnow() - timedelta(days=90)
     upserted = 0
     state_counts = {"not_started": 0, "watching": 0,
                     "completed": 0, "abandoned": 0}
+    # Wie bei den Filmen: neuer Stand oder Favorit -> Vorlauf verwerfen.
+    verlauf_geaendert = False
 
     with get_session() as s:
+        # Der Folgenabruf oben dauert bei vielen Serien eine Weile; wurde das
+        # Konto waehrenddessen entfernt, nichts mehr dafuer schreiben.
+        if s.get(User, user_id) is None:
+            return {"error": "user not found"}
         for it in raw_series:
             sid = it.get("Id")
             if not sid or not s.get(Series, sid):
@@ -444,6 +553,8 @@ def sync_series_progress(user_id: int) -> dict:
                 watched_eps = max(0, total_eps - unwatched)
             last_played = _parse_jf_dt(ud.get("LastPlayedDate"))
             is_fav = bool(ud.get("IsFavorite"))
+            bewertung = ud.get("Rating")
+            bewertung = float(bewertung) if isinstance(bewertung, (int, float)) else None
 
             if total_eps == 0:
                 state = "not_started"
@@ -467,6 +578,11 @@ def sync_series_progress(user_id: int) -> dict:
             if row is None:
                 row = SeriesProgress(user_id=user_id, series_id=sid)
                 s.add(row)
+            if ((row.state or "not_started", bool(row.is_favorite), int(row.episodes_watched or 0),
+                 _zeit_vergleichbar(row.last_played), row.user_rating)
+                    != (state, is_fav, int(watched_eps or 0), _zeit_vergleichbar(last_played), bewertung)):
+                verlauf_geaendert = True
+            row.user_rating = bewertung
             row.episodes_watched = watched_eps
             row.total_episodes = total_eps
             row.next_up_id = nu_id
@@ -477,10 +593,31 @@ def sync_series_progress(user_id: int) -> dict:
             row.updated_at = datetime.utcnow()
             upserted += 1
             state_counts[state] = state_counts.get(state, 0) + 1
+
+        # Sehstand je Staffel: fuer abgerufene Serien ersetzen; Zeilen zu
+        # Serien, die das Konto nicht mehr sieht (oder die weg sind), loeschen.
+        sichtbar = {it.get("Id") for it in raw_series}
+        for alt in s.exec(select(StaffelStand).where(StaffelStand.user_id == user_id)).all():
+            if alt.series_id not in sichtbar or (alt.series_id in staffel_staende
+                                                 and alt.season not in staffel_staende[alt.series_id]):
+                s.delete(alt)
+        for sid, staende in staffel_staende.items():
+            if not s.get(Series, sid):
+                continue
+            for nr, werte in staende.items():
+                zeile = (s.get(StaffelStand, (user_id, sid, nr))
+                         or StaffelStand(user_id=user_id, series_id=sid, season=nr))
+                for k, v in werte.items():
+                    setattr(zeile, k, v)
+                zeile.updated_at = datetime.utcnow()
+                s.add(zeile)
         s.commit()
 
     log.info("Series-progress sync user=%d: %d entries, states=%s",
              user_id, upserted, state_counts)
+    if verlauf_geaendert:
+        from chat_engine import vorlauf_verwerfen
+        vorlauf_verwerfen(user_id)
     return {"user_id": user_id, "synced": upserted, "states": state_counts}
 
 
@@ -506,10 +643,18 @@ def sync_watch_state(user_id: int) -> dict:
     # fetch_user_items liefert ALLE Filme, die Jellyfin diesem Konto zeigt -
     # gesehene wie ungesehene, mit den Rechten des Kontos (Bibliotheks-
     # freigaben, Altersgrenze, gesperrte Tags). Das ist die sichtbare Menge.
-    sichtbarkeit.speichern(user_id, sichtbarkeit.FILM, [raw.get("Id") for raw in items])
+    if sichtbarkeit.speichern(user_id, sichtbarkeit.FILM,
+                              [raw.get("Id") for raw in items]).get("konto_fehlt"):
+        # Konto waehrend des Abrufs entfernt: nichts mehr dafuer schreiben.
+        return {"error": "user not found"}
     upserted = 0
+    # Neu gesehen, bewertet oder Favorit? Dann passen die vorberechneten
+    # Chat-Antworten nicht mehr (chat_engine.vorlauf_verwerfen).
+    verlauf_geaendert = False
 
     with get_session() as s:
+        if s.get(User, user_id) is None:
+            return {"error": "user not found"}   # waehrenddessen entfernt
         for raw in items:
             movie_id = raw["Id"]
             # Only if movie exists in our cache
@@ -520,6 +665,12 @@ def sync_watch_state(user_id: int) -> dict:
             if ws is None:
                 ws = WatchState(user_id=user_id, movie_id=movie_id)
                 s.add(ws)
+            # Mit last_played: auch ein Wiedersehen aendert "zuletzt gesehen".
+            vorher = (bool(ws.played), ws.user_rating, bool(ws.is_favorite),
+                      _zeit_vergleichbar(ws.last_played))
+            if vorher != (bool(ud["played"]), ud["user_rating"], bool(ud["is_favorite"]),
+                          _zeit_vergleichbar(ud["last_played"])):
+                verlauf_geaendert = True
             ws.played = ud["played"]
             ws.play_count = ud["play_count"]
             ws.last_played = ud["last_played"]
@@ -532,4 +683,7 @@ def sync_watch_state(user_id: int) -> dict:
         s.commit()
 
     log.info("Watch-state sync for user %d: %d entries", user_id, upserted)
+    if verlauf_geaendert:
+        from chat_engine import vorlauf_verwerfen
+        vorlauf_verwerfen(user_id)
     return {"user_id": user_id, "synced": upserted}

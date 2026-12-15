@@ -2,14 +2,16 @@
   /* Serienuebersicht, auf dieselben Bausteine gebracht wie die Filmseite:
      PosterCard statt eigener Kachel, gleiche Filterzeile, gleicher Kopf.
 
-     Bewusst ohne KI-Suche: der Endpunkt /recommendations/mood durchsucht
-     Filme und Serien gemeinsam und liefert gemischte Treffer — auf einer
-     reinen Serienseite waere das mehr verwirrend als hilfreich. Wer so
-     sucht, nutzt das Feld in der Kopfleiste. */
+     Seit Paket 4 (Testbericht) auch mit denselben Filtern wie die Filmliste
+     (Fortschritt, Jahrzehnt, deutscher Ton, Favoriten, Merkliste) und mit der
+     KI-Beschreibungssuche. Die laeuft hier mit media_type=series, liefert
+     also nur Serien - der alte Einwand (gemischte Treffer) gilt nicht mehr. */
   import { onMount } from 'svelte';
   import { page } from '$app/stores';
   import PosterCard from '$lib/components/PosterCard.svelte';
+  import Row from '$lib/components/Row.svelte';
   import { t, genre as genreText } from '$lib/i18n.svelte.js';
+  import { stufe } from '$lib/stufen.js';
 
   let items = $state([]);
   let total = $state(0);
@@ -17,55 +19,122 @@
   let error = $state('');
   let q = $state('');
   let genre = $state('');
-  let sort = $state('name');
+  let jahrzehnt = $state('');
+  let fortschritt = $state('');
+  let deutschOnly = $state(false);
+  let favOnly = $state(false);
+  let merkOnly = $state(false);
+  const STANDARD_SORT = 'name';
+  let sort = $state(STANDARD_SORT);
   let order = $state('asc');
 
+  /* KI-Suche ab drei Woertern, wie in der Filmliste. */
+  const KI_AB_WOERTERN = 3;
+  let kiTreffer = $state([]);
+  let kiLaeuft = $state(false);
+  let kiHinweis = $state('');
+  /* Starke Treffer, die man schon gesehen hat (die Suche zeigt nur Ungesehenes). */
+  let kiBekannt = $state([]);
+  const wortzahl = (x) => x.trim().split(/\s+/).filter(Boolean).length;
+  const kiGefragt = $derived(wortzahl(q) >= KI_AB_WOERTERN);
+  const kiStattLeere = $derived(kiGefragt && !loading && items.length === 0
+                                && (kiTreffer.length > 0 || kiLaeuft));
+
+  /* Antworten kommen nicht zwingend in der Reihenfolge zurueck, in der sie
+     losgeschickt wurden - die letzte Anfrage gewinnt. */
+  let ladeLauf = 0;
+
   async function load() {
+    const meins = ++ladeLauf;
     loading = true;
     error = '';
     try {
       const params = new URLSearchParams({ sort, order, limit: '500' });
       if (q.trim()) params.set('q', q.trim());
       if (genre) params.set('genre', genre);
+      if (jahrzehnt) params.set('decade', jahrzehnt);
+      if (fortschritt) params.set('fortschritt', fortschritt);
+      if (deutschOnly) params.set('audio_lang', 'de');
+      if (favOnly) params.set('favorites_only', 'true');
+      if (merkOnly) params.set('watchlist_only', 'true');
       const r = await fetch(`/api/series?${params}`, { credentials: 'include' });
       if (r.status === 401) { window.location.href = '/login'; return; }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data = await r.json();
+      if (meins !== ladeLauf) return;
       items = data.items || [];
       total = data.total || 0;
     } catch (e) {
+      if (meins !== ladeLauf) return;
       error = String(e?.message || e);
     } finally {
-      loading = false;
+      if (meins === ladeLauf) loading = false;
     }
+  }
+
+  let kiLauf = 0;
+  async function ladeKi(text) {
+    const meins = ++kiLauf;
+    kiLaeuft = true;
+    try {
+      const r = await fetch('/api/recommendations/mood?media_type=series&k=12&q=' + encodeURIComponent(text));
+      if (meins !== kiLauf) return;
+      const d = r.ok ? await r.json() : null;
+      kiTreffer = d?.results || [];
+      kiBekannt = d?.bekannt || [];
+      kiHinweis = (d?.ungefaehr || d?.nach_profil) ? (d.hinweis || '') : '';
+    } catch { if (meins === kiLauf) { kiTreffer = []; kiBekannt = []; kiHinweis = ''; } }
+    finally { if (meins === kiLauf) kiLaeuft = false; }
   }
 
   let sucheTimer = null;
   function beiEingabe() {
     clearTimeout(sucheTimer);
-    sucheTimer = setTimeout(load, 250);
+    sucheTimer = setTimeout(() => {
+      load();
+      const text = q.trim();
+      if (wortzahl(text) >= KI_AB_WOERTERN) ladeKi(text);
+      else { kiTreffer = []; kiBekannt = []; kiLauf++; kiLaeuft = false; }
+    }, 250);
   }
 
-  /* Die Auswahlliste wurde aus den angezeigten Treffern gebaut und schrumpfte
-     damit, sobald ein Genre gesetzt war — von einem Genre kam man nicht mehr
-     direkt zum naechsten. Ein Serien-Facettenendpunkt existiert nicht, also
-     wird der Bestand einmal ungefiltert geholt; danach bleibt die Liste
-     vollstaendig, egal was gefiltert ist. */
+  /* Die Auswahllisten (Genres, Jahrzehnte) kommen aus dem ungefilterten
+     Bestand: aus den angezeigten Treffern gebaut, schrumpften sie mit jedem
+     gesetzten Filter. Ein Serien-Facettenendpunkt existiert nicht, also wird
+     der Bestand einmal ungefiltert geholt. */
   let alleGenres = $state([]);
+  let jahrzehnte = $state([]);
 
-  async function ladeGenres() {
+  async function ladeBestand() {
     try {
       const r = await fetch('/api/series?limit=500', { credentials: 'include' });
       if (!r.ok) return;
       const d = await r.json();
-      const set = new Set();
-      for (const s of (d.items || [])) for (const g of (s.genres || [])) set.add(g);
-      alleGenres = [...set].sort();
+      // Mit Anzahl je Genre wie bei den Filmen (Testbericht).
+      const set = new Map();
+      const dek = new Map();
+      for (const x of (d.items || [])) {
+        for (const g of (x.genres || [])) set.set(g, (set.get(g) ?? 0) + 1);
+        if (x.year) {
+          const j = Math.floor(x.year / 10) * 10;
+          dek.set(j, (dek.get(j) ?? 0) + 1);
+        }
+      }
+      alleGenres = [...set].sort((a, b) => b[1] - a[1]).map(([name, anzahl]) => ({ name, anzahl }));
+      jahrzehnte = [...dek].sort((a, b) => b[0] - a[0]).map(([j, anzahl]) => ({ j, anzahl }));
     } catch {}
   }
 
-  const filterAktiv = $derived(!!(q || genre));
-  function zuruecksetzen() { q = ''; genre = ''; load(); }
+  const filterAktiv = $derived(!!(q || genre || jahrzehnt || fortschritt || deutschOnly || favOnly || merkOnly
+                                   || sort !== STANDARD_SORT || order !== 'asc'));
+  /* Setzt auch die Sortierung zurueck (Testbericht 12/2026). */
+  function zuruecksetzen() {
+    q = ''; genre = ''; jahrzehnt = ''; fortschritt = '';
+    deutschOnly = false; favOnly = false; merkOnly = false;
+    sort = STANDARD_SORT; order = 'asc';
+    kiTreffer = []; kiBekannt = []; kiLauf++; kiLaeuft = false;
+    load();
+  }
 
   function jahrText(s) {
     if (!s.year) return '';
@@ -79,12 +148,47 @@
                          s.rating ? `★ ${s.rating.toFixed(1)}` : null]
                         .filter(Boolean).join(' · ');
 
+  /* Filter und Scrollposition im Verlauf merken, wie auf der Filmseite:
+     "Zurueck" von einer Serie fuehrt sonst auf eine frisch geladene Liste
+     ganz oben. Wiederherstellung und onMount melden die Ladung nur an,
+     ausgefuehrt wird sie einmal am Ende des Ticks. */
+  let ausSchnappschuss = false;
+  let startTimer = null;
+  let zielScrollY = 0;
+  function starteLadung(scrollY = 0) {
+    zielScrollY = scrollY;
+    clearTimeout(startTimer);
+    startTimer = setTimeout(async () => {
+      await load();
+      if (kiGefragt) ladeKi(q);
+      if (zielScrollY) requestAnimationFrame(() => window.scrollTo(0, zielScrollY));
+    }, 0);
+  }
+
+  export const snapshot = {
+    capture: () => ({ q, genre, jahrzehnt, fortschritt, deutschOnly, favOnly, merkOnly, sort, order,
+                      scrollY: typeof window !== 'undefined' ? window.scrollY : 0 }),
+    restore: (s) => {
+      if (!s) return;
+      ausSchnappschuss = true;
+      q = s.q ?? ''; genre = s.genre ?? ''; jahrzehnt = s.jahrzehnt ?? '';
+      fortschritt = s.fortschritt ?? ''; deutschOnly = !!s.deutschOnly;
+      favOnly = !!s.favOnly; merkOnly = !!s.merkOnly;
+      sort = s.sort ?? 'name'; order = s.order ?? 'asc';
+      starteLadung(s.scrollY ?? 0);
+    },
+  };
+
   onMount(() => {
-    const sp = $page.url.searchParams;
-    if (sp.get('genre')) genre = sp.get('genre');
-    if (sp.get('q')) q = sp.get('q');
-    ladeGenres();
-    load();
+    if (!ausSchnappschuss) {
+      const sp = $page.url.searchParams;
+      if (sp.get('genre')) genre = sp.get('genre');
+      if (sp.get('q')) q = sp.get('q');
+      if (sp.get('decade')) jahrzehnt = sp.get('decade');
+      starteLadung();
+    }
+    ladeBestand();
+    return () => { clearTimeout(startTimer); clearTimeout(sucheTimer); };
   });
 </script>
 
@@ -95,14 +199,16 @@
 
   <div class="kopf">
     <h2>{t('serien.deine')}</h2>
-    <span class="zahl">{loading ? '…' : t('serien.anzahl', { n: items.length, gesamt: total })}</span>
+    {#if !kiStattLeere}
+      <span class="zahl">{loading ? '…' : t('serien.anzahl', { n: items.length, gesamt: total })}</span>
+    {/if}
   </div>
 
   <div class="suchzeile">
     <label class="feld">
       <span class="lupe" aria-hidden="true">⌕</span>
       <input type="search" bind:value={q} oninput={beiEingabe}
-             placeholder={t('serien.suchePlatzhalter')}
+             placeholder={t('serien.suchePlatzhalterKi')}
              aria-label={t('serien.sucheLabel')} />
       {#if q}
         <button class="leeren" onclick={() => { q = ''; beiEingabe(); }}
@@ -117,8 +223,32 @@
   <div class="filter">
     <select bind:value={genre} onchange={load} aria-label={t('serien.genre')}>
       <option value="">{t('serien.alleGenres')}</option>
-      {#each alleGenres as g}<option value={g}>{genreText(g)}</option>{/each}
+      {#each alleGenres as g}<option value={g.name}>{genreText(g.name)} ({g.anzahl})</option>{/each}
     </select>
+    <select bind:value={jahrzehnt} onchange={load} aria-label={t('serien.jahrzehnt')}>
+      <option value="">{t('serien.alleJahrzehnte')}</option>
+      {#each jahrzehnte as d}
+        <option value={String(d.j)}>{t('serien.jahrzehntName', { j: d.j })} ({d.anzahl})</option>
+      {/each}
+    </select>
+    <select bind:value={fortschritt} onchange={load} aria-label={t('serien.fortschritt')}>
+      <option value="">{t('serien.fortschrittAlle')}</option>
+      <option value="neu">{t('serien.fortschrittNeu')}</option>
+      <option value="angefangen">{t('serien.fortschrittAngefangen')}</option>
+      <option value="durch">{t('serien.fortschrittDurch')}</option>
+    </select>
+    <label class="schalter" class:an={favOnly}>
+      <input type="checkbox" bind:checked={favOnly} onchange={load} aria-label={t('serien.favoriten')} />
+      <span aria-hidden="true">♥︎ {t('serien.favoriten')}</span>
+    </label>
+    <label class="schalter" class:an={merkOnly}>
+      <input type="checkbox" bind:checked={merkOnly} onchange={load} aria-label={t('serien.merkliste')} />
+      <span aria-hidden="true">{t('serien.merkliste')}</span>
+    </label>
+    <label class="schalter" class:an={deutschOnly}>
+      <input type="checkbox" bind:checked={deutschOnly} onchange={load} aria-label={t('serien.deutscherTon')} />
+      <span aria-hidden="true">{t('serien.deutscherTon')}</span>
+    </label>
     <select bind:value={sort} aria-label={t('serien.sortierung')}
             onchange={() => { if (sort === 'ai_match' && order === 'asc') order = 'desc'; load(); }}>
       <option value="name">{t('serien.sortTitel')}</option>
@@ -133,13 +263,41 @@
     </select>
   </div>
 
+  {#if kiGefragt}
+    {#if kiTreffer.length}
+      <Row title={t('serien.kiVorschlaege')} level={2}
+           sub={kiLaeuft ? t('serien.kiSuchtNoch') : (kiHinweis || t('serien.kiPassendZu', { q }))}>
+        {#each kiTreffer as r (r.movie_id)}
+          <PosterCard
+            id={r.movie_id}
+            name={r.name}
+            href={`/series/${r.movie_id}`}
+            facts={[r.year, r.episode_count ? t('serien.folgen', { n: r.episode_count }) : null].filter(Boolean).join(' · ')}
+            badge={r.relevanz != null ? t(`serien.treffer${stufe(r.relevanz)}`) : null}
+          />
+        {/each}
+      </Row>
+      {#if kiBekannt.length && !kiLaeuft}
+        <p class="bekannt">{t('serien.kennstDuSchon')}
+          {#each kiBekannt as b, i (b.movie_id)}{i ? ', ' : ' '}<a href={b.media_type === 'series' ? `/series/${b.movie_id}` : `/movie/${b.movie_id}`}>{b.name}</a>{/each}
+        </p>
+      {/if}
+    {:else if kiLaeuft}
+      <p class="hinweis">{t('serien.kiSucht')}</p>
+    {/if}
+  {/if}
+
   {#if error}
     <p class="hinweis fehler">{t('serien.fehlerText', { text: error })}</p>
   {:else if loading}
     <p class="hinweis">{t('serien.ladeSerien')}</p>
+  {:else if kiStattLeere}
+    {#if kiTreffer.length}
+      <p class="hinweis">{t('serien.nurKiTreffer')}</p>
+    {/if}
   {:else if items.length === 0}
     <div class="leer">
-      <p>{filterAktiv ? t('serien.keinTreffer') : t('serien.nochKeine')}</p>
+      <p>{q.trim() ? t('serien.keinTreffer') : filterAktiv ? t('serien.keinFilter') : t('serien.nochKeine')}</p>
     </div>
   {:else}
     <div class="gitter">
@@ -227,6 +385,21 @@
   .filter select:hover { border-color: var(--gold-ring); }
   .filter select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
+  .schalter {
+    /* border-box: sonst kamen Innenabstand und Rand zur halben Breite dazu,
+       und am Handy stand jeder Schalter allein in seiner Zeile. */
+    box-sizing: border-box;
+    display: flex; align-items: center; gap: 7px;
+    height: 38px; padding: 0 var(--s-3);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: var(--r-sm); cursor: pointer;
+    font-size: 13px; color: var(--text-muted); user-select: none;
+    transition: all var(--dur-fast) var(--ease);
+  }
+  .schalter:hover { border-color: var(--gold-ring); }
+  .schalter.an { color: var(--accent); border-color: var(--accent); background: var(--gold-wash); }
+  .schalter input { accent-color: var(--accent); margin: 0; }
+
   /* Volle Breite, Spaltenzahl in festen Stufen. Vorher deckelte main auf
      1800px: auf einem 3840px-Schirm blieben 1944px ungenutzt, waehrend die
      Kacheln bei 243px klein blieben. Jetzt 12 Spalten a 297px statt 7 a 243px
@@ -249,6 +422,8 @@
   }
 
   .hinweis { color: var(--text-dim); font-style: italic; padding: var(--s-5) 0; }
+  .bekannt { color: var(--text-dim); margin: calc(-1 * var(--s-3)) 0 var(--s-5); }
+  .bekannt a { color: var(--text); }
   .hinweis.fehler { color: var(--danger); font-style: normal; }
   .leer { padding: var(--s-7) 0; }
   .leer p { color: var(--text-muted); margin: 0; }
@@ -256,7 +431,7 @@
   @media (max-width: 820px) {
     main { padding: var(--s-4) var(--s-4) var(--s-8); }
     .kopf h2 { font-size: 24px; }
-    .filter select { flex: 1 1 calc(50% - var(--s-2)); }
+    .filter select, .schalter { flex: 1 1 calc(50% - var(--s-2)); }
     .gitter { gap: var(--s-3); }
   }
 </style>

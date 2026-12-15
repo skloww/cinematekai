@@ -82,7 +82,22 @@ STANDARD: dict[str, dict[str, Any]] = {
         "model": "",
     },
     "tmdb": {"bearer": ""},
-    "seerr": {"url": ""},
+    "seerr": {
+        "url": "",           # so, wie der Browser Seerr oeffnet (Links)
+        "api_url": "",       # optional: Adresse fuer den Server, leer = url
+        "api_key": "",       # zum Lesen der Anfragen (seerr.py), optional
+    },
+    # Nur fuer Links von "Aufraeumen" (loeschempfehlung.py): so, wie der
+    # Browser Radarr bzw. Sonarr oeffnet. Kein Schluessel - CinematekAI liest
+    # und aendert dort nichts.
+    "radarr": {"url": ""},
+    "sonarr": {"url": ""},
+    # Trailer (trailerclips.py, main.get_trailer): "off" = gar keine Trailer
+    # (Medienordner wird weder gelesen noch beschrieben), "play" = vorhandene
+    # Clips abspielen, nichts laden oder schreiben (Vorgabe; ":ro" reicht),
+    # "create" = zusaetzlich Clips anlegen (Medienordner schreibend, laedt
+    # Videos von YouTube).
+    "trailer": {"modus": "play"},
     "schedule": {
         "hour": 10,
         "minute": 30,
@@ -95,6 +110,10 @@ STANDARD: dict[str, dict[str, Any]] = {
         # Sprache fuer alle, die selbst keine gewaehlt haben, und fuer die
         # Anmeldeseite (siehe texte.py).
         "language": "de",
+        # Antworten der Chat-Vorschlagsknoepfe nachts vorberechnen:
+        # "auto" (nur, wenn der Chat langsam ist; siehe cron.vorlauf_noetig),
+        # "always" oder "never".
+        "chat_preload": "auto",
     },
 }
 
@@ -104,13 +123,15 @@ GEHEIM: dict[str, set[str]] = {
     "llm_fallback": {"api_key"},
     "embedding": {"api_key"},
     "tmdb": {"bearer"},
+    "seerr": {"api_key"},
 }
 
 # Abschnitte, deren Schluessel an eine Adresse gebunden ist.
 _ANBIETER_ABSCHNITTE = ("llm", "llm_fallback", "embedding")
 
 _URL_FELDER = {("jellyfin", "url"), ("jellyfin", "public_url"), ("llm", "url"),
-               ("llm_fallback", "url"), ("embedding", "url"), ("seerr", "url")}
+               ("llm_fallback", "url"), ("embedding", "url"), ("seerr", "url"),
+               ("seerr", "api_url"), ("radarr", "url"), ("sonarr", "url")}
 
 _GRENZEN: dict[tuple[str, str], tuple[int, int]] = {
     ("llm", "parallel"): (1, 32),
@@ -120,6 +141,10 @@ _GRENZEN: dict[tuple[str, str], tuple[int, int]] = {
     ("schedule", "minute"): (0, 59),
     ("general", "session_lifetime_days"): (1, 365),
 }
+
+
+VORLAUF_MODI = ("auto", "always", "never")
+TRAILER_MODI = ("off", "play", "create")
 
 
 class EinstellungFehler(ValueError):
@@ -138,6 +163,8 @@ _T = {
         "zeitzone": "Unbekannte Zeitzone {wert!r} (Beispiel: Europe/Berlin)",
         "sprache": "Sprache: erlaubt sind de und en",
         "medienpfad": "Medienpfad muss ein absoluter Pfad im Container sein (z. B. /media)",
+        "vorlauf": "Chat-Vorschläge vorberechnen: erlaubt sind auto, always und never",
+        "trailer_modus": "Trailer: erlaubt sind off, play und create",
         "abschnitt": "Unbekannter Abschnitt {abschnitt!r}",
         "felder": "Unbekannte Felder in {abschnitt}: {felder}",
     },
@@ -150,6 +177,8 @@ _T = {
         "zeitzone": "Unknown time zone {wert!r} (example: Europe/Berlin)",
         "sprache": "Language: allowed values are de and en",
         "medienpfad": "Media path must be an absolute path inside the container (e.g. /media)",
+        "vorlauf": "Precompute chat suggestions: allowed values are auto, always and never",
+        "trailer_modus": "Trailers: allowed values are off, play and create",
         "abschnitt": "Unknown section {abschnitt!r}",
         "felder": "Unknown fields in {abschnitt}: {felder}",
     },
@@ -404,6 +433,10 @@ def _pruefen(abschnitt: str, feld: str, wert: Any) -> Any:
         raise _fehler("sprache")
     if (abschnitt, feld) == ("general", "media_root") and not wert.startswith("/"):
         raise _fehler("medienpfad")
+    if (abschnitt, feld) == ("general", "chat_preload") and wert not in VORLAUF_MODI:
+        raise _fehler("vorlauf")
+    if (abschnitt, feld) == ("trailer", "modus") and wert not in TRAILER_MODI:
+        raise _fehler("trailer_modus")
     return wert
 
 
@@ -451,6 +484,17 @@ def speichern(abschnitt: str, werte: dict) -> dict:
             if umgezogen and not neuer_schluessel and alt["api_key"]:
                 neu["api_key"] = ""
                 log.info("%s: Anbieter/Adresse geaendert, alter Schluessel verworfen", abschnitt)
+
+        if abschnitt == "seerr":
+            # Der Schluessel gehoert zu dem Server, an den er geht: zieht die
+            # Adresse um und kommt kein neuer mit, wird er verworfen (wie bei
+            # den Anbietern oben).
+            def _ziel(a: dict) -> str:
+                return ((a.get("api_url") or "").strip() or (a.get("url") or "").strip()).rstrip("/").lower()
+            if (_ziel(neu) != _ziel(alt) and alt["api_key"]
+                    and not str(werte.get("api_key") or "").strip()):
+                neu["api_key"] = ""
+                log.info("seerr: Adresse geaendert, alter Schluessel verworfen")
 
         with engine.begin() as conn:
             _tabelle_sicherstellen(conn)

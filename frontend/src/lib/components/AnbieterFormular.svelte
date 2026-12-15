@@ -16,6 +16,7 @@
        naechsten). Das Formular sagt das vorher, statt es still passieren zu
        lassen. */
   import { tick } from 'svelte';
+  import { nachfragen } from '$lib/rueckfrage.svelte.js';
   import { api, adresse } from '$lib/api.js';
   import { t, zahl } from '$lib/i18n.svelte.js';
   import '$lib/formular.css';
@@ -230,7 +231,9 @@
     const fehler = pruefen();
     if (fehler) { meldung = { art: 'fehler', ...fehler }; return; }
     if (istEinbettung && 'model' in neu && String(basis.model ?? '').trim()
-        && !confirm(t(neu.model ? 'formular.einbettFrage' : 'formular.einbettAusFrage'))) return;
+        && !(await nachfragen({ titel: t(neu.model ? 'formular.einbettTitel' : 'formular.einbettAusTitel'),
+                                text: t(neu.model ? 'formular.einbettFrage' : 'formular.einbettAusFrage'),
+                                ja: t('allgemein.speichern') }))) return;
     const verworfen = schluesselVerworfen;
     laeuft = 'speichern';
     const r = await api(`/api/admin/settings/${abschnitt}`, { method: 'PUT', body: neu });
@@ -242,7 +245,9 @@
   }
 
   async function schluesselEntfernen() {
-    if (!confirm(t('formular.schluesselEntfernenFrage'))) return;
+    if (!(await nachfragen({ titel: t('formular.schluesselEntfernenTitel'),
+                             text: t('formular.schluesselEntfernenFrage'),
+                             ja: t('formular.entfernenJa') }))) return;
     laeuft = 'entfernen';
     const r = await api(`/api/admin/settings/${abschnitt}`, { method: 'PUT', body: { api_key: null } });
     laeuft = '';

@@ -25,13 +25,16 @@ services:
       # Database, vector index and settings (including API keys). Back this
       # folder up; it is everything the app needs to keep.
       - ./data:/app/data
-      # Optional, read-only, only for local trailers: CinematekAI plays a
-      # trailer stored as <movie folder>/backdrops/trailer.mp4 next to the
-      # movie file (Jellyfin does not index it). The right-hand side must be
-      # the path under which Jellyfin itself sees your media, because the file
-      # paths from Jellyfin's API are used unchanged. /media is the default;
-      # if Jellyfin uses another path, mount it there and set "Media path in
-      # the container" in Admin -> Settings to match.
+      # Optional, only for trailer clips: CinematekAI plays a clip stored as
+      # <movie folder>/backdrops/trailer.mp4 next to the movie file (Jellyfin
+      # shows the same file as a theme video). The folder is found from the
+      # file path Jellyfin reports, even if Jellyfin mounts your media under
+      # another path. /media is the default; to use a different one, set
+      # "Media path in the container" in Admin -> Settings.
+      # Admin -> Settings -> Trailers has three modes: "No trailers" (no mount
+      # needed), "Play only" (default; read-only :ro is enough) and "Play and
+      # create". Only for the last one drop ":ro" - CinematekAI then writes
+      # only backdrops/trailer.mp4 inside your movie folders.
       # - /path/to/media:/media:ro
     # Also brings the container back up after the host reboots, not only
     # after a crash.

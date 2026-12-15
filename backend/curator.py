@@ -94,7 +94,10 @@ INSTRUCTIONS = """AUFGABE
 4. rangliste: zehn weitere Filme in Reihenfolge, fuer den Knopf "Neuer Vorschlag".
 Jeder Film hoechstens einmal. Kein Film aus "Film des Tages der letzten Tage".
 Gib zu jeder Nummer den exakten Titel aus der Liste an; die Begruendung muss sich auf genau diesen Titel beziehen.
-Begruendungen: je ein bis zwei deutsche Saetze, konkret ueber Stimmung und Ton, gern mit Bezug auf einen seiner Lieblingsfilme. Sprich ihn mit "du" an. Keine Floskeln, keine Nummern im Text.
+Begruendungen: konkret ueber Stimmung und Ton, gern mit Bezug auf einen seiner Lieblingsfilme. Sprich ihn mit "du" an. Keine Floskeln, keine Nummern im Text.
+Laenge: beim film_des_tages ein bis zwei deutsche Saetze, hoechstens 220 Zeichen. Bei thematisch, ausreisser und rangliste genau ein Satz, hoechstens 140 Zeichen — sie stehen in schmalen Kacheln.
+Nenne keine Abschnitts- oder Listennamen aus dieser Anfrage (also nicht "Herz-Liste", "Lieblingsfilme-Liste" oder "Fans von") und keine Klammerzusaetze dazu — nenne die Filme selbst.
+Alle Kandidaten stehen schon in seiner Sammlung und sind noch ungesehen. Schreib nie, ein Film fehle in der Sammlung oder muesse erst besorgt werden.
 Bei wenig Sehhistorie: waehle breit beliebte, gut bewertete Filme mit Abwechslung.
 
 JSON-Format:
@@ -245,12 +248,24 @@ def _candidate_pool(user_id: int, profile: dict, hidden: set[str]) -> list[dict]
               if c.get("media_type") == "movie" and sicht.film(c["movie_id"])]
     have = {c["movie_id"] for c in ranked}
     seen = profile["seen_ids"]
+    # Spaetere Teile einer Reihe, deren frueherer Teil noch offen ist, hat
+    # daily_candidates herausgenommen - ueber den Rest kaemen genau sie
+    # zurueck (Testbericht: "Quantumania", obwohl Teil 2 ungesehen war).
+    reihen = R._reihen_index()
+
+    def zu_frueh(m) -> bool:
+        cols = [c for c in (m.collection_ids or "").split(",") if c]
+        return any(i not in seen and sicht.film(i) for i in R.fruehere_teile(m.id, cols, reihen))
+
     with get_session() as s:
         rest = [m for m in s.exec(select(Movie)).all()
                 if m.id not in seen and m.id not in hidden and m.id not in have
-                and sicht.film(m.id)]
+                and sicht.film(m.id) and not zu_frueh(m)]
     rest.sort(key=lambda m: -(m.community_rating or 0))
-    return ranked + R._hydrate([{"movie_id": m.id, "score": 0.0} for m in rest])
+    # Dokus ueber reale Verbrechen: daily_candidates laesst sie schon weg,
+    # der Rest kommt direkt aus der Tabelle (inhaltsfilter).
+    from inhaltsfilter import ohne_heikles
+    return ranked + ohne_heikles(R._hydrate([{"movie_id": m.id, "score": 0.0} for m in rest]))
 
 
 def _cand_line(nr: int, c: dict) -> str:
@@ -266,6 +281,9 @@ def _cand_line(nr: int, c: dict) -> str:
         bits.append(f"TMDB {c['rating']:.1f}")
     if c.get("tmdb_because"):
         bits.append("Fans von: " + ", ".join(f'"{b}"' for b in c["tmdb_because"][:2]))
+    if c.get("angefragt"):
+        # Selbst in Seerr angefragt (seerr.py) - ein Wunsch, kein Geschmack.
+        bits.append("hat ihn selbst angefragt")
     return " | ".join(bits)
 
 
@@ -454,7 +472,7 @@ def curate(user_id: int, profile: dict, hidden: set[str],
             invalid += 1
             return None
         used.add(c["movie_id"])
-        return {**c, "curator_reason": (entry.get("grund") or "").strip() or None}
+        return {**c, "curator_reason": texte.begruendung_saeubern(entry.get("grund")) or None}
 
     fod = pick(data.get("film_des_tages"))
     if not fod:

@@ -29,3 +29,11 @@ backend/dev
 
 .git
 **/*.tar.gz
+
+# Bilder fuer die READMEs und die Demo, mit der sie entstehen - nicht im Image
+docs
+tools/demo
+
+# Testreihe und CI - laufen vor dem Bau, gehoeren nicht ins Image
+tests
+.github

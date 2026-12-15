@@ -40,6 +40,7 @@ from sqlmodel import select
 import anbieter
 import llm_client
 import settings
+import sichtbarkeit
 import texte
 from config import DATA_DIR
 from database import get_session, User, ChatMessage, ChatPreload
@@ -64,6 +65,10 @@ _T = {
         "grund_nicht_eingerichtet": NICHT_EINGERICHTET,
         "grund_kein_einbettungsmodell": "Kein Einbettungsmodell eingerichtet",
         "grund_kein_sprachmodell": "Kein Sprachmodell eingerichtet",
+        "grund_seerr_aus": "Seerr-Anfragen sind aus (Adresse oder API-Schlüssel fehlt)",
+        "grund_seerr_laeuft": "läuft bereits",
+        "grund_vorlauf_nie": "Vorberechnen ist abgeschaltet (Einstellung: nie)",
+        "grund_vorlauf_schnell": "Chat schnell genug: erstes Wort im Median nach {sekunden} s ({n} Messungen)",
 
         "uebersprungen": "übersprungen: {grund}",
         "laeuft_bereits": "läuft bereits (eine andere Einbettung ist noch aktiv)",
@@ -85,19 +90,36 @@ _T = {
         "job_embed_missing": "Fehlende Embeddings berechnen (Filme + Serien)",
         "job_embed_user_profiles": "Nutzer-Profilvektoren für Match-Score",
         "job_tmdb_refresh": "TMDB-Listen „Wer das mochte, mochte auch“ nachladen (30 Tage Cache)",
+        "job_seerr_requests": "Anfragen aus Seerr lesen (wer was angefragt hat; zusätzlich alle 30 Minuten)",
         "job_daily_recommendations": "Tages-Empfehlung, vom KI-Kurator gewählt (2–12 min je Nutzer, abhängig vom Sprachmodell; ohne Sprachmodell mit großem Kontext mechanisch)",
         "job_missing_suggestions": "„Fehlt in deiner Sammlung“ — passende Filme außerhalb von Jellyfin (alle 6 Tage)",
         "job_weekly_series": "Serie der Woche pro User (Cache 7 Tage)",
-        "job_preload_chat": "Chat-Vorschläge mit dem Sprachmodell vorberechnen (~4 min mit Cloud-Modell)",
+        "job_preload_chat": "Chat-Vorschläge mit dem Sprachmodell vorberechnen (nach Einstellung; automatisch nur bei langsamem Chat)",
         "job_prune_chat": "Chat-Historie älter als 24h löschen",
         "job_prune_stale": "Karteileichen entfernen (verwaiste Watch-States, Episoden, abgelaufene Sessions, "
-                           "TMDB-Daten älter als 170 Tage)",
+                           "Reste entfernter Konten, TMDB-Daten älter als 170 Tage)",
         "job_warm_similarities": "Passungswerte vorab berechnen, damit die Startseite sofort lädt",
+        "job_jellyfin_listen": "Listen in Jellyfin aktualisieren („Für dich“, Merkliste) – nur für Personen, die sie unter „Mein Konto“ eingeschaltet haben",
+        "job_trailer_clips": "Trailer-Clips für Jellyfin anlegen (offizielle Trailer zuerst; je Lauf bis 40 neue und 15 Ersetzungen) – nur im Modus „Abspielen und anlegen“",
+        "grund_trailer_aus": "Trailer sind aus (Admin → Einstellungen → Trailer)",
+        "grund_trailer_nur_abspielen": "Modus „Nur abspielen“ – es wird nichts geladen oder angelegt (Admin → Einstellungen → Trailer)",
+        "grund_trailer_kein_ytdlp": "yt-dlp ist noch nicht installiert (Admin → Einstellungen → Trailer)",
+        "grund_trailer_kein_ffmpeg": "ffmpeg fehlt im Container",
+        "grund_trailer_keine_medien": "Der Medienordner ist nicht eingebunden",
+        "grund_trailer_nur_lesend": "Der Medienordner ist nur lesend eingebunden",
+        "grund_trailer_laeuft": "läuft bereits",
+        "trailer_ergebnis": "+{neu} neu, {ersetzt} ersetzt, {fehl} gescheitert – {mit_clip} von {titel} mit Clip",
+        "trailer_gesperrt": " – YouTube sperrt gerade, morgen geht es weiter",
+        "trailer_umgestellt": " – angehalten, weil der Trailer-Modus umgestellt wurde",
     },
     "en": {
         "grund_nicht_eingerichtet": "CinematekAI is not set up yet",
         "grund_kein_einbettungsmodell": "No embedding model set up",
         "grund_kein_sprachmodell": "No language model set up",
+        "grund_seerr_aus": "Seerr requests are off (address or API key missing)",
+        "grund_seerr_laeuft": "already running",
+        "grund_vorlauf_nie": "Precomputing is switched off (setting: never)",
+        "grund_vorlauf_schnell": "Chat fast enough: first word after {sekunden} s (median, {n} measurements)",
 
         "uebersprungen": "skipped: {grund}",
         "laeuft_bereits": "already running (another embedding run is still active)",
@@ -119,14 +141,27 @@ _T = {
         "job_embed_missing": "Compute missing embeddings (movies + series)",
         "job_embed_user_profiles": "User profile vectors for the match score",
         "job_tmdb_refresh": "Reload TMDB “People who liked this also liked” lists (30-day cache)",
+        "job_seerr_requests": "Read requests from Seerr (who requested what; also every 30 minutes)",
         "job_daily_recommendations": "Daily pick, chosen by the AI curator (2–12 min per user, depending on the language model; picked mechanically without a large-context language model)",
         "job_missing_suggestions": "“Missing from your collection” — matching movies outside Jellyfin (every 6 days)",
         "job_weekly_series": "Series of the week per user (7-day cache)",
-        "job_preload_chat": "Precompute chat suggestions with the language model (~4 min with a cloud model)",
+        "job_preload_chat": "Precompute chat suggestions with the language model (per setting; automatically only when the chat is slow)",
         "job_prune_chat": "Delete chat history older than 24h",
         "job_prune_stale": "Remove stale records (orphaned watch states, episodes, expired sessions, "
-                           "TMDB data older than 170 days)",
+                           "leftovers of removed accounts, TMDB data older than 170 days)",
         "job_warm_similarities": "Precompute match values so the home page loads instantly",
+        "job_jellyfin_listen": "Update the lists in Jellyfin (“For you”, watchlist) – only for people who switched them on under “My account”",
+        "job_trailer_clips": "Create trailer clips for Jellyfin (official trailers first; up to 40 new and 15 replacements per run) – only in the mode “Play and create”",
+        "grund_trailer_aus": "Trailers are off (Admin → Settings → Trailers)",
+        "grund_trailer_nur_abspielen": "Mode “Play only” – nothing is downloaded or created (Admin → Settings → Trailers)",
+        "grund_trailer_kein_ytdlp": "yt-dlp is not installed yet (Admin → Settings → Trailers)",
+        "grund_trailer_kein_ffmpeg": "ffmpeg is missing in the container",
+        "grund_trailer_keine_medien": "The media folder is not mounted",
+        "grund_trailer_nur_lesend": "The media folder is mounted read-only",
+        "grund_trailer_laeuft": "already running",
+        "trailer_ergebnis": "+{neu} new, {ersetzt} replaced, {fehl} failed – {mit_clip} of {titel} with a clip",
+        "trailer_gesperrt": " – YouTube is blocking right now, continuing tomorrow",
+        "trailer_umgestellt": " – stopped because the trailer mode was changed",
     },
 }
 
@@ -143,7 +178,8 @@ def grund_text(ergebnis: dict, sprache: str | None = None) -> str:
     bleibt dessen Text, wie er ist."""
     schluessel = "grund_" + str(ergebnis.get("skipped_key") or "")
     if schluessel in _T["de"]:
-        return _t(schluessel, sprache)
+        # "skipped_werte": Zahlen fuer den Text (Vorlauf: Sekunden, Messungen)
+        return _t(schluessel, sprache, **(ergebnis.get("skipped_werte") or {}))
     return str(ergebnis.get("skipped") or "")
 
 
@@ -290,6 +326,22 @@ def _braucht(*pruefungen: Callable[[], Optional[str]]):
 # ---------------------------------------------------------------------------
 
 @_braucht(_ohne_jellyfin)
+def job_jellyfin_listen() -> dict:
+    """Listen in Jellyfin (wiedergabelisten.py) fuer alle, die sie
+    eingeschaltet haben; laeuft nach der Tagesempfehlung."""
+    import wiedergabelisten
+    return wiedergabelisten.alle_abgleichen()
+
+
+@_braucht(_ohne_jellyfin)
+def job_trailer_clips() -> dict:
+    """Trailer-Clips (trailerclips.py) - nur im Trailer-Modus "create". Laeuft
+    als letzter Schritt der Kette: er laedt Videos und dauert."""
+    import trailerclips
+    return trailerclips.job()
+
+
+@_braucht(_ohne_jellyfin)
 def job_sync_library() -> dict:
     from sync import sync_library
     log.info("cron: sync_library ...")
@@ -381,12 +433,57 @@ def job_daily_recommendations() -> dict:
     return out
 
 
+# Ab dieser Wartezeit bis zum ersten Wort (Median, Sekunden) lohnt der
+# Vorlauf im Modus "auto". Gemessen am 14.10.2026: Cloud-Modell (NVIDIA)
+# 8,9 s, Rueckfall (ArliAI) 33 s; ein lokales Modell auf dem Prozessor
+# brauchte frueher 1 bis 5 Minuten.
+VORLAUF_LANGSAM_AB_S = 20
+# Unter so vielen Messungen entscheidet "auto" fuer den Vorlauf: der misst
+# dabei selbst (seine Aufrufe stehen im KI-Protokoll), und die naechste
+# Nacht entscheidet mit Zahlen.
+VORLAUF_MIN_MESSUNGEN = 5
+
+
+def vorlauf_noetig() -> tuple[bool, str, dict]:
+    """Soll der Vorlauf heute rechnen? ``(ja/nein, Grund fuers Log, Ergebnis
+    fuers Ueberspringen)``. Das dritte Feld hat die Form von _braucht
+    (skipped/skipped_key), damit Oberflaeche und Kette es als uebersprungen
+    erkennen und in ihrer Sprache anzeigen; leer, wenn gerechnet wird."""
+    import ki_protokoll
+    modus = (settings.get("general").get("chat_preload") or "auto").strip()
+    if modus == "never":
+        return False, "abgeschaltet (Einstellung: nie)", {
+            "skipped": _t("grund_vorlauf_nie", "de"), "skipped_key": "vorlauf_nie"}
+    if modus == "always":
+        return True, "Einstellung: immer", {}
+    n, median = ki_protokoll.erstes_wort(llm_client.active_model())
+    if n < VORLAUF_MIN_MESSUNGEN:
+        return True, f"automatisch: noch zu wenig Messungen ({n})", {}
+    if median > VORLAUF_LANGSAM_AB_S:
+        return True, f"automatisch: Chat langsam, erstes Wort im Median {median:.1f} s ({n} Messungen)", {}
+    werte = {"sekunden": int(round(median)), "n": n}
+    return False, f"automatisch: Chat schnell genug, erstes Wort im Median {median:.1f} s ({n} Messungen)", {
+        "skipped": _t("grund_vorlauf_schnell", "de", **werte), "skipped_key": "vorlauf_schnell",
+        "skipped_werte": werte}
+
+
 @_braucht(_ohne_sprachmodell)
 def job_preload_chat_suggestions() -> dict:
     """For each user, run every default chip-question through the LLM and
     store the final answer in ChatPreload. Clicking the chip then renders
-    instantly from cache instead of waiting 60-120 s."""
-    from chat_engine import stream_chat, looks_like_context_dump
+    instantly from cache instead of waiting for the model.
+
+    Ob gerechnet wird, entscheidet vorlauf_noetig (Einstellung "Chat-
+    Vorschlaege vorberechnen"). Rechnet er nicht, werden vorhandene Antworten
+    verworfen: sonst stuenden sie bis zu einem Tag veraltet hinter den Knoepfen."""
+    from chat_engine import (stream_chat, looks_like_context_dump, vorlauf_verwerfen,
+                             vorlauf_verworfen_seit)
+    noetig, grund, uebersprungen = vorlauf_noetig()
+    if not noetig:
+        verworfen = vorlauf_verwerfen()
+        log.info("cron: Chat-Vorschlaege nicht vorberechnet — %s (%d verworfen)", grund, verworfen)
+        return {**uebersprungen, "verworfen": verworfen}
+    log.info("cron: Chat-Vorschlaege werden vorberechnet — %s", grund)
     with get_session() as s:
         users = s.exec(select(User)).all()
 
@@ -394,7 +491,9 @@ def job_preload_chat_suggestions() -> dict:
         chunks: list[str] = []
         for chunk in stream_chat(user_id, prompt, history=None, sprache=sprache):
             chunks.append(chunk)
-        return "".join(chunks).strip()
+        # Wie im Live-Chat ohne interne Begriffe (chat_engine._INTERNE_BEGRIFFE).
+        from chat_engine import interne_begriffe_saeubern
+        return interne_begriffe_saeubern("".join(chunks)).strip()
 
     out: dict[str, dict] = {}
     for u in users:
@@ -404,8 +503,22 @@ def job_preload_chat_suggestions() -> dict:
         # Frage nicht mehr zu den Knoepfen der Seite; sie fragt dann live,
         # bis der naechste Lauf nachzieht.
         sprache = texte.fuer_nutzer(u)
+        # Steht ein Abgleich mit Jellyfin aus, ist fuer die Person (ein Teil)
+        # verborgen (sichtbarkeit.py): Antworten auf so einen Stand muss
+        # niemand vorberechnen. Alte verwerfen - sie stammen womoeglich aus
+        # der Zeit, als ohne Abgleich kein Filter galt (bis 1.2.0), und
+        # koennten gesperrte Titel nennen. /chat/preload zeigt sie bis dahin
+        # ohnehin nicht.
+        if sichtbarkeit.ausstehend(u.id):
+            vorlauf_verwerfen(u.id)
+            out[u.jellyfin_username] = {"uebersprungen": "Abgleich mit Jellyfin steht aus"}
+            continue
         for key, prompt in chat_suggestions(sprache):
             try:
+                # Beginn der Berechnung: wird die Person waehrenddessen
+                # verworfen (Bewertung, Sync), gehoert die Antwort nicht mehr
+                # gespeichert - sie kennt den neuen Stand nicht.
+                beginn = datetime.utcnow()
                 # Drain the generator — we don't need the token stream here,
                 # just the final text.
                 answer = _drain(u.id, prompt, sprache)
@@ -434,18 +547,27 @@ def job_preload_chat_suggestions() -> dict:
                 if not answer:
                     per_user[key] = "empty"
                     continue
+                if vorlauf_verworfen_seit(u.id, beginn):
+                    per_user[key] = "verworfen (Verlauf hat sich geaendert)"
+                    continue
                 with get_session() as s2:
                     row = s2.get(ChatPreload, (u.id, key))
+                    # created_at = Beginn der Berechnung: so alt ist der Stand,
+                    # den die Antwort kennt (siehe chat_engine.vorlauf_frisch).
                     if row:
                         row.prompt = prompt
                         row.answer = answer
-                        row.created_at = datetime.utcnow()
+                        row.created_at = beginn
                     else:
                         s2.add(ChatPreload(
                             user_id=u.id, prompt_key=key, prompt=prompt,
-                            answer=answer, created_at=datetime.utcnow(),
+                            answer=answer, created_at=beginn,
                         ))
-                    s2.commit()
+                    # Titel waehrenddessen entzogen: nicht speichern
+                    # (Pruefung nach dem Schreiben, vor dem Commit).
+                    if not sichtbarkeit.festschreiben(s2, f"u:{u.id}:", beginn):
+                        per_user[key] = "verworfen (Sichtbarkeit hat sich geaendert)"
+                        continue
                 per_user[key] = (f"ok ({len(answer)} chars"
                                  f"{', 2. Versuch' if retried else ''})")
             except Exception as e:
@@ -458,15 +580,17 @@ def job_preload_chat_suggestions() -> dict:
 @_braucht(_ohne_einbettung)
 def job_embed_user_profiles() -> dict:
     """Compute and store per-user taste-profile vectors for filmdetail match-score."""
-    from user_profile import build_profile, profile_to_query_text
+    from user_profile import build_profile
     from embeddings import embed_user_profile
+    import kennenlernen
     with get_session() as s:
         users = s.exec(select(User)).all()
     out = {}
     for u in users:
         try:
             p = build_profile(u.id)
-            q = profile_to_query_text(p)
+            # Wie profile_to_query_text, dazu "mag ..." aus dem Kennenlernen.
+            q = kennenlernen.profiltext(u.id, p)
             ok = embed_user_profile(u.id, q)
             out[u.jellyfin_username] = "ok" if ok else "skipped"
         except Exception as e:
@@ -513,6 +637,12 @@ def job_tmdb_refresh() -> dict:
     """TMDB-„Wer das mochte, mochte auch"-Listen fuer alle Signal-Titel nachladen."""
     from tmdb_client import refresh_seeds
     return refresh_seeds()
+
+
+def job_seerr_requests() -> dict:
+    """Anfragen aus Seerr lesen (seerr.py). Ohne Adresse/Schluessel: aus."""
+    import seerr
+    return seerr.abgleichen()
 
 
 def job_weekly_series() -> dict:
@@ -573,13 +703,16 @@ def job_prune_stale() -> dict:
       * WatchState/SeriesProgress ohne zugehoerigen Film bzw. Serie — entstanden,
         weil das Loeschen im Sync nicht kaskadierte (inzwischen behoben, dieser
         Job raeumt den Altbestand und faengt kuenftige Faelle ab).
-      * Episoden ohne Serie.
+      * Episoden ohne Serie, ebenso Staffeln und Sehstaende je Staffel.
       * Abgelaufene Sitzungen; die wurden bislang nie geloescht (zuletzt 34 von 38).
       * Vektoren ohne Datenbankzeile in der Sammlung des aktuellen
         Einbettungsmodells — der Sync loescht die Zeile, nicht den Vektor
         (siehe verwaiste_vektoren_entfernen in embeddings.py).
+      * Daten entfernter Konten, die ein beim Entfernen noch laufender
+        Auftrag danach geschrieben hat (konten.reste_entfernen).
+      * Erledigte und abgelaufene "Gemeinsam gesehen"-Zeilen.
     """
-    from database import (Movie, Series, Episode, WatchState, SeriesProgress,
+    from database import (Movie, Series, Episode, WatchState, SeriesProgress, Staffel, StaffelStand,
                           UserSession, Watchlist, NotInterested)
 
     with get_session() as s:
@@ -593,6 +726,8 @@ def job_prune_stale() -> dict:
                    if p.series_id not in series_ids]
         ep_gone = [e for e in s.exec(select(Episode)).all()
                    if e.series_id not in series_ids]
+        staffel_gone = [x for x in (*s.exec(select(Staffel)).all(), *s.exec(select(StaffelStand)).all())
+                        if x.series_id not in series_ids]
         sess_gone = [x for x in s.exec(select(UserSession)).all()
                      if x.expires_at < datetime.utcnow()]
         # Merkliste zeigt bewusst ohne Fremdschluessel auf Filme *und* Serien —
@@ -603,7 +738,7 @@ def job_prune_stale() -> dict:
         ni_gone = [n for n in s.exec(select(NotInterested)).all()
                    if n.until < datetime.utcnow() or n.item_id not in known_ids]
 
-        for row in (*ws_gone, *sp_gone, *ep_gone, *sess_gone, *wl_gone, *ni_gone):
+        for row in (*ws_gone, *sp_gone, *ep_gone, *staffel_gone, *sess_gone, *wl_gone, *ni_gone):
             s.delete(row)
         s.commit()
 
@@ -620,6 +755,14 @@ def job_prune_stale() -> dict:
         log.warning("cron: prune_stale — Vektoren aufraeumen fehlgeschlagen: %s", e)
         vektoren_weg = 0
 
+    # Eigenes try/except wie oben: ein Fehler hier soll den Rest nicht kippen.
+    try:
+        import konten
+        konten_weg = konten.reste_entfernen()
+    except Exception as e:
+        log.warning("cron: prune_stale — Reste entfernter Konten nicht geloescht: %s", e)
+        konten_weg = {"konten": 0, "profilvektoren": 0}
+
     # TMDB-Daten: aelter als 170 Tage weg (siehe tmdb_client.aufraeumen).
     # Laeuft zusaetzlich als eigener Tagesjob, falls die Kette abgeschaltet ist.
     tmdb_weg = _tmdb_aufbewahrung()
@@ -632,15 +775,36 @@ def job_prune_stale() -> dict:
         log.warning("cron: prune_stale — KI-Protokoll aufraeumen fehlgeschlagen: %s", e)
         protokoll_weg = 0
 
+    # "Gemeinsam gesehen": abgelaufene Nachfragen und Hinweise, eigene
+    # Markierungen nach dem Rueckgaengig-Fenster (gemeinsam_gesehen.py).
+    try:
+        import gemeinsam_gesehen
+        gesehen_weg = gemeinsam_gesehen.aufraeumen()
+    except Exception as e:
+        log.warning("cron: prune_stale — Gemeinsam gesehen aufraeumen fehlgeschlagen: %s", e)
+        gesehen_weg = 0
+
+    # Wisch-/Veto-Runden einen Tag nach ihrem Ende, alte Abende (runden.py).
+    try:
+        import runden
+        runden_weg = runden.aufraeumen()
+    except Exception as e:
+        log.warning("cron: prune_stale — Runden aufraeumen fehlgeschlagen: %s", e)
+        runden_weg = 0
+
     result = {
         "watchstate": len(ws_gone),
         "seriesprogress": len(sp_gone),
         "episodes": len(ep_gone),
+        "staffeln": len(staffel_gone),
         "sessions": len(sess_gone),
         "watchlist": len(wl_gone),
         "not_interested": len(ni_gone),
         "vektoren": vektoren_weg,
+        "entfernte_konten": konten_weg["konten"],
         "ki_protokoll": protokoll_weg,
+        "gemeinsam_gesehen": gesehen_weg,
+        "runden": runden_weg,
         **tmdb_weg,
     }
     log.info("cron: prune_stale — %s", result)
@@ -656,13 +820,16 @@ JOBS: dict[str, Callable[[], dict]] = {
     "embed_missing":           job_embed_missing,
     "embed_user_profiles":     job_embed_user_profiles,
     "tmdb_refresh":            job_tmdb_refresh,
+    "seerr_requests":          job_seerr_requests,
     "daily_recommendations":   job_daily_recommendations,
+    "jellyfin_listen":         job_jellyfin_listen,
     "missing_suggestions":     job_missing_suggestions,
     "weekly_series":           job_weekly_series,
     "preload_chat":            job_preload_chat_suggestions,
     "prune_chat":              job_prune_chat_history,
     "prune_stale":             job_prune_stale,
     "warm_similarities":       job_warm_similarities,
+    "trailer_clips":           job_trailer_clips,
 }
 
 
@@ -705,6 +872,13 @@ def _summarise(result, sprache: str | None = None) -> str:
                 return text
             if "skipped" in result:
                 return _t("uebersprungen", sprache, grund=grund_text(result, sprache))
+            if isinstance(result.get("trailer"), dict):
+                tr, z = result["trailer"], result.get("zaehlung") or {}
+                text = _t("trailer_ergebnis", sprache, neu=tr.get("neu", 0), ersetzt=tr.get("ersetzt", 0),
+                          fehl=tr.get("fehlgeschlagen", 0), mit_clip=z.get("mit_clip", 0),
+                          titel=z.get("titel", 0))
+                return text + (_t("trailer_gesperrt", sprache) if result.get("gesperrt") else "") \
+                    + (_t("trailer_umgestellt", sprache) if result.get("umgestellt") else "")
             if result.get("status") == "laeuft_bereits":
                 # embed_all laeuft nur einmal gleichzeitig (Sperre in
                 # embeddings.py) — z. B. wenn im Admin-Bereich gerade neu
@@ -798,13 +972,16 @@ def run_nightly() -> dict:
         "embed_missing",
         "embed_user_profiles",
         "tmdb_refresh",
+        "seerr_requests",
         "daily_recommendations",
+        "jellyfin_listen",
         "missing_suggestions",
         "weekly_series",
         "preload_chat",
         "prune_chat",
         "prune_stale",
         "warm_similarities",
+        "trailer_clips",
     ]
     summary = {}
     for name in order:
@@ -877,6 +1054,21 @@ def _zeitplan_geaendert(alt: dict, neu: dict) -> None:
     _ensure_job(neu)
 
 
+def _seerr_geaendert(alt: dict, neu: dict) -> None:
+    """Beobachter fuer settings "seerr": im Hintergrund neu abgleichen."""
+    if all(alt.get(k) == neu.get(k) for k in ("api_url", "api_key")) and (
+            alt.get("url") == neu.get("url") or (neu.get("api_url") or "").strip()):
+        return            # nur die Browser-Adresse geaendert, der Server liest woanders
+    import seerr
+
+    def _lauf():
+        try:
+            seerr.abgleichen()
+        except Exception as e:
+            log.warning("Seerr-Abgleich nach Einstellungsaenderung: %s", e)
+    threading.Thread(target=_lauf, daemon=True, name="seerr-abgleich").start()
+
+
 def start() -> None:
     global _scheduler, _beobachter_aktiv
     if _scheduler is not None:
@@ -898,6 +1090,19 @@ def start() -> None:
         coalesce=True,
         replace_existing=True,
     )
+    # Seerr-Anfragen alle 30 Minuten (ohne Seerr tut der Job nichts). So
+    # steht ein gerade angefragter Film nicht erst am naechsten Morgen in
+    # "Von dir angefragt".
+    import seerr
+    _scheduler.add_job(
+        seerr.abgleichen_still,
+        trigger=IntervalTrigger(minutes=seerr.ABGLEICH_MINUTEN),
+        id="seerr_anfragen",
+        next_run_time=datetime.now(_scheduler.timezone) + timedelta(minutes=2),
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
     _scheduler.start()
     if not _beobachter_aktiv:
         # Einmal registrieren, auch wenn start() nach stop() erneut laeuft —
@@ -905,6 +1110,9 @@ def start() -> None:
         # greift egal, wo gespeichert wurde: /admin/cron/schedule oder die
         # Einstellungsseite (PUT /admin/settings/schedule).
         settings.beobachten("schedule", _zeitplan_geaendert)
+        # Seerr-Adresse oder -Schluessel geaendert: gleich neu lesen (oder,
+        # wenn Seerr jetzt aus ist, die gespeicherten Anfragen verwerfen).
+        settings.beobachten("seerr", _seerr_geaendert)
         _beobachter_aktiv = True
 
 

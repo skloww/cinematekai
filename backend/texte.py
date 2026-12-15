@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import re
 from typing import Any, Mapping, Optional
 
 log = logging.getLogger("cinematekai.texte")
@@ -127,8 +128,52 @@ _GENRE_EN = {
 }
 
 
+# Jellyfin/TMDB benennen Reihen mit deutschen Metadaten "Ant-Man Filmreihe".
+# In "Setzt die „{col}“-Reihe fort" stand dann "Filmreihe-Reihe", und auf
+# Englisch blieb das deutsche Wort stehen.
+_REIHEN_ENDUNG = re.compile(r"\s*[-–—:]?\s*(?:Filmreihe|Reihe|Sammlung|Collection|Saga)\s*$",
+                            re.IGNORECASE)
+
+
+def reihe(name: str) -> str:
+    """Anzeigename einer Filmreihe ohne angehaengtes "Filmreihe"/"Collection".
+    Bleibt sonst nichts uebrig, der Name, wie er war."""
+    kurz = _REIHEN_ENDUNG.sub("", name or "").strip()
+    return kurz or (name or "")
+
+
 def genre(name: str, sprache: Optional[str] = None) -> str:
     """Genre-Namen fuer die Ausgabe in der gewuenschten Sprache."""
     if (normalisieren(sprache) or aktuell()) == "en":
         return _GENRE_EN.get((name or "").strip().lower(), name)
     return name
+
+
+# Interne Begriffe in KI-Begruendungen. Die Anfrage an den Kurator gliedert
+# den Geschmack in Abschnitte ("Lieblingsfilme (Herz = mag ich …)"), und das
+# Modell schrieb das gelegentlich zurueck: "Du liebst den ersten Teil
+# (Herz-Liste) …" stand am 27.11.2026 im Film des Tages. Der Kurator-Prompt
+# verbietet das seit 12/2026; das hier ist das Sicherheitsnetz fuer Antworten,
+# die es trotzdem tun, und fuer schon gespeicherte Begruendungen.
+# Nur Klammern, die nach Listenname aussehen: Herz/Lieblings/Favorit/heart/
+# favourite zusammen mit Liste/list, oder ein blosses Herz. "(Schindlers Liste)"
+# bleibt stehen, weil davor keines der Merkmalwoerter steht.
+_INTERNE_KLAMMER = re.compile(
+    r"\s*\((?:"
+    r"[^()]*?\b(?:herz\w*|lieblings\w*|favorit\w*|heart\w*|favou?rite\w*)[^()]*?\b(?:liste|list)\b[^()]*"
+    r"|(?:mit |dein |deinem |ein )?herz(?:chen)?(?:\s*=\s*mag ich)?"
+    r"|♥︎?|❤️?"
+    r")\)",
+    re.IGNORECASE,
+)
+
+
+def begruendung_saeubern(text: Optional[str]) -> str:
+    """KI-Begruendung ohne Listennamen aus der Anfrage, ohne doppelte
+    Leerzeichen und ohne Leerzeichen vor Satzzeichen. Leer bleibt leer."""
+    if not isinstance(text, str):
+        return ""
+    sauber = _INTERNE_KLAMMER.sub("", text)
+    sauber = re.sub(r"[ \t]{2,}", " ", sauber)
+    sauber = re.sub(r"\s+([,.;:!?…])", r"\1", sauber)
+    return sauber.strip()

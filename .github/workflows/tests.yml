@@ -1,0 +1,102 @@
+# Runs the test suite (tests/) and builds the interface.
+#
+# Triggers:
+#   - every push to a branch and every pull request
+#   - manual run (Actions -> "Tests" -> Run workflow)
+#   - called by "Publish Docker image" before it builds: no image is
+#     published from a commit whose tests fail
+#
+# The tests need no Jellyfin, no AI service and no internet: every outside
+# service is replaced by a stand-in inside the test. Run them locally with
+#   python tests/alle_tests.py
+# from the repository root (Python 3.12 with backend/requirements.txt).
+
+name: Tests
+
+on:
+  # Branches only: a version tag runs the tests through "Publish Docker image".
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the older run pointless. (Called from
+# the publish workflow, github.workflow is that workflow's name, so the two
+# never share a group.)
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      # Same Python as the image (Dockerfile: python:3.12-slim).
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install the backend packages
+        run: python -m pip install -r backend/requirements.txt
+
+      # A few tests run the interface's text files through Node (no npm
+      # install needed).
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Run the tests
+        env:
+          PYTHONIOENCODING: utf-8
+          # Shared runners have noisy disks and CPUs: the speed test allows
+          # 250 ms instead of 50 ms for the slowest single call.
+          CINEMATEKAI_TEST_GRENZE_MS: "250"
+        run: python tests/alle_tests.py --logs test-logs
+
+      # Each test writes its full output to test-logs/<test>.log; kept for a
+      # week so a failure can be read without running it again.
+      - name: Keep the test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-logs
+          path: test-logs/
+          retention-days: 7
+
+  frontend:
+    name: Interface build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      # Same Node as the image (Dockerfile: node:22-alpine).
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install the interface packages
+        run: npm ci
+
+      - name: Build the interface
+        run: npm run build

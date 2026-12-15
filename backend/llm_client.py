@@ -5,7 +5,8 @@ Welche Modelle das sind, steht in den Einstellungen (Abschnitte ``llm`` und
 bei jedem Aufruf, nichts wird beim Import festgehalten.
 
 Drei Wege zum Modell (siehe anbieter.py): das OpenAI-Format, das fast alle
-Anbieter sprechen, Anthropics eigenes Format und Ollamas eigene API.
+Anbieter sprechen, Claude ueber Anthropics offizielles SDK (claude_anbieter.py)
+und Ollamas eigene API.
 
 Was hier sonst noch passiert und warum:
   * Manche Tarife erlauben nur **eine Anfrage gleichzeitig** (ArliAI Core) —
@@ -473,108 +474,44 @@ def _openai_stream(v, model, messages, temperature, max_tokens, read_timeout) ->
 
 
 # ---------------------------------------------------------------------------
-# Anthropic
+# Anthropic (Claude): offizielles SDK in claude_anbieter.py
 # ---------------------------------------------------------------------------
+# Hier nur Anfrageplatz, gelernte Eigenheiten und Token-Zahlen; Anfrage,
+# Fehleruebersetzung und Ablehnungen regelt claude_anbieter.py. Geladen wird
+# das SDK erst, wenn Claude eingerichtet ist.
 
-def _anthropic_body(model, messages, temperature, max_tokens, stream, json_mode, eigen):
-    system = [m["content"] for m in messages if m.get("role") == "system"]
-    verlauf: list[dict] = []
-    for m in messages:
-        if m.get("role") == "system":
-            continue
-        rolle = "assistant" if m.get("role") == "assistant" else "user"
-        # Anthropic verlangt abwechselnde Rollen; zwei Nutzernachrichten in
-        # Folge (Verlauf + neue Frage) werden zusammengelegt.
-        if verlauf and verlauf[-1]["role"] == rolle:
-            verlauf[-1]["content"] += "\n\n" + (m.get("content") or "")
-        else:
-            verlauf.append({"role": rolle, "content": m.get("content") or ""})
-    if not verlauf or verlauf[0]["role"] != "user":
-        verlauf.insert(0, {"role": "user", "content": "(Beginn des Gespraechs)"})
-    text = "\n\n".join(s for s in system if s)
-    if json_mode:
-        text += ("\n\n" if text else "") + ("Antworte ausschliesslich mit einem gueltigen "
-                                            "JSON-Objekt, ohne Text davor oder danach.")
-    n = min(int(max_tokens), int(eigen.get("max_tokens_cap") or max_tokens))
-    body = {"model": model, "max_tokens": n, "messages": verlauf, "stream": stream}
-    if text:
-        body["system"] = text
-    if not eigen.get("ohne_temperature"):
-        body["temperature"] = max(0.0, min(1.0, float(temperature)))
-    return body
-
-
-def _anthropic_complete(v, model, messages, temperature, max_tokens, timeout, json_mode,
+def _anthropic_complete(v, model, messages, max_tokens, timeout, json_mode, extra,
                         slot_warten) -> str:
+    import claude_anbieter
     eigen = _eigen.setdefault((v.url, model), {})
-    t0 = time.monotonic()
-    for _ in range(4):
-        body = _anthropic_body(model, messages, temperature, max_tokens, False, json_mode, eigen)
-        r = _senden(v, f"{v.url}/messages", body, timeout, slot_warten)
-        if r.status_code == 400 and _aus_fehler_lernen(r.text, body, eigen, None):
-            continue
-        break
-    if r.status_code >= 400:
-        raise _fehler(v, r)
-    data = r.json()
-    teile = [b.get("text") or "" for b in data.get("content") or [] if b.get("type") == "text"]
-    usage = data.get("usage") or {}
-    _nutzung.wert = {"ein": usage.get("input_tokens"), "aus": usage.get("output_tokens")}
-    log.info("%s %s: %s Prompt-, %s Antwort-Tokens, Ende=%s, %.0fs", v.name, model,
-             usage.get("input_tokens"), usage.get("output_tokens"), data.get("stop_reason"),
-             time.monotonic() - t0)
-    text = strip_reasoning("".join(teile))
+    slot = _slot(v)
+    if not slot.acquire(timeout=slot_warten):
+        raise TimeoutError(_t("kein_platz"))
+    try:
+        text, nutzung, ende = claude_anbieter.antwort(
+            v, model, messages, max_tokens=max_tokens, timeout=timeout,
+            json_mode=json_mode, extra=extra, eigen=eigen)
+    finally:
+        slot.release()
+    _nutzung.wert = nutzung or None
+    text = strip_reasoning(text)
     if not text:
-        raise ValueError(_t("leer_ende", ende=data.get("stop_reason")))
+        raise ValueError(_t("leer_ende", ende=ende))
     return text
 
 
-def _anthropic_deltas(r: httpx.Response) -> Iterator[str]:
-    for line in r.iter_lines():
-        if not line or not line.startswith("data:"):
-            continue
-        try:
-            ereignis = json.loads(line[5:].strip())
-        except json.JSONDecodeError:
-            continue
-        art = ereignis.get("type")
-        if art == "content_block_delta":
-            delta = ereignis.get("delta") or {}
-            # thinking_delta (erweitertes Denken) bleibt draussen.
-            if delta.get("type") == "text_delta" and delta.get("text"):
-                yield delta["text"]
-        elif art == "error":
-            fehler = ereignis.get("error") or {}
-            raise AnbieterFehler(f"Anthropic: {fehler.get('type')}: {fehler.get('message')}")
-        elif art == "message_stop":
-            break
-
-
-def _anthropic_stream(v, model, messages, temperature, max_tokens, read_timeout) -> Iterator[str]:
+def _anthropic_stream(v, model, messages, max_tokens, read_timeout) -> Iterator[str]:
+    import claude_anbieter
     eigen = _eigen.setdefault((v.url, model), {})
     slot = _slot(v)
     if not slot.acquire(timeout=SLOT_WAIT_S):
         raise TimeoutError(_t("kein_platz"))
     try:
-        raten = 0
-        with httpx.Client(timeout=_timeout(read_timeout)) as c:
-            for _ in range(6):
-                body = _anthropic_body(model, messages, temperature, max_tokens, True, False, eigen)
-                with c.stream("POST", f"{v.url}/messages", headers=anbieter.kopfzeilen(v),
-                              json=body) as r:
-                    if r.status_code >= 400:
-                        text = r.read().decode(errors="replace")
-                        if r.status_code == 429 and raten < RATE_RETRIES:
-                            raten += 1
-                            time.sleep(_ratenwartezeit(r))
-                            continue
-                        if r.status_code == 400 and _aus_fehler_lernen(text, body, eigen, None):
-                            continue
-                        raise httpx.HTTPStatusError(anbieter.fehlertext(v, r.status_code, text),
-                                                    request=r.request, response=r)
-                    yield from _ohne_denken(_anthropic_deltas(r))
-                    return
-            raise TimeoutError(_t("anbieter_belegt"))
+        nutzung: dict = {}
+        yield from claude_anbieter.strom(v, model, messages, max_tokens=max_tokens,
+                                         read_timeout=read_timeout, eigen=eigen,
+                                         nutzung=nutzung)
+        _nutzung.wert = nutzung or None
     finally:
         slot.release()
 
@@ -627,8 +564,9 @@ def _complete_mit(v: Verbindung, a: dict, model: str, messages: list[dict], *,
             num_ctx=int(a.get("context_tokens") or 8192), temperature=temperature,
             timeout=timeout))
     if v.api == "anthropic":
-        return _anthropic_complete(v, model, messages, temperature, max_tokens, timeout,
-                                   json_mode, slot_warten)
+        # Ohne Temperatur: Claude nimmt seit API-Version 2026-10-21 keine an.
+        return _anthropic_complete(v, model, messages, max_tokens, timeout, json_mode,
+                                   extra, slot_warten)
     return _openai_complete(v, model, messages, temperature, max_tokens, timeout, json_mode,
                             extra, slot_warten)
 
@@ -641,7 +579,7 @@ def _stream_mit(v: Verbindung, a: dict, model: str, messages: list[dict], *,
             num_ctx=int(a.get("context_tokens") or 8192), temperature=temperature,
             read_timeout=read_timeout))
     if v.api == "anthropic":
-        return _anthropic_stream(v, model, messages, temperature, max_tokens, read_timeout)
+        return _anthropic_stream(v, model, messages, max_tokens, read_timeout)
     return _openai_stream(v, model, messages, temperature, max_tokens, read_timeout)
 
 

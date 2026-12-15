@@ -81,6 +81,12 @@ ABANDONED_AFTER_DAYS = 30
 # Position in der TMDB-Liste zaehlt: Platz 1 voll, Platz 20 etwa halb.
 _POSITION_DECAY = 40.0
 
+# Titel und Kurzinhalt holt der naechtliche Lauf in jeder Sprache der
+# Oberflaeche (texte.SPRACHEN) - welche jemand benutzt, steht nicht fest
+# (ohne eigene Wahl gilt die des Browsers). Die Reihenfolge der Liste kommt
+# aus der Standardsprache; die anderen Abrufe liefern nur die Texte.
+_TMDB_SPRACHE = {"de": "de-DE", "en": "en-US"}
+
 
 def _bearer() -> str:
     return (settings.get("tmdb")["bearer"] or "").strip()
@@ -98,9 +104,9 @@ def poster_url(poster_path: str | None, size: str = "w342") -> str | None:
 # HTTP + Zwischenspeicher
 # ---------------------------------------------------------------------------
 
-def _get(path: str, params: dict | None = None) -> dict:
+def _get(path: str, params: dict | None = None, sprache: str = texte.STANDARD) -> dict:
     headers = {"Authorization": f"Bearer {_bearer()}", "Accept": "application/json"}
-    query = {"language": "de-DE", **(params or {})}
+    query = {"language": _TMDB_SPRACHE.get(sprache, "de-DE"), **(params or {})}
     with httpx.Client(timeout=20.0, headers=headers) as c:
         r = c.get(f"{API_BASE}{path}", params=query)
         if r.status_code == 429:          # Rate-Limit: kurz warten, einmal wiederholen
@@ -108,6 +114,25 @@ def _get(path: str, params: dict | None = None) -> dict:
             r = c.get(f"{API_BASE}{path}", params=query)
         r.raise_for_status()
         return r.json()
+
+
+def trailer_videos(art: str, tmdb_id: str) -> list[dict]:
+    """Trailer und Teaser auf YouTube zu einem Film (``art="movie"``) oder
+    einer Serie (``"tv"``), fuer trailerclips.py: deutsch, englisch und ohne
+    Sprache; gibt es davon keinen, die der Originalsprache. Rohdaten von TMDB
+    (key, name, type, official, iso_639_1, size, published_at)."""
+    def brauchbar(vs: list[dict]) -> list[dict]:
+        return [v for v in vs if v.get("site") == "YouTube"
+                and v.get("type") in ("Trailer", "Teaser") and v.get("key")]
+
+    d = _get(f"/{art}/{tmdb_id}", {"append_to_response": "videos",
+                                   "include_video_language": "de,en,null"})
+    videos = list((d.get("videos") or {}).get("results") or [])
+    orig = d.get("original_language")
+    if not brauchbar(videos) and orig and orig not in ("de", "en"):
+        d2 = _get(f"/{art}/{tmdb_id}/videos", {"include_video_language": orig})
+        videos += d2.get("results") or []
+    return brauchbar(videos)
 
 
 def token_pruefen(bearer: str) -> bool:
@@ -154,6 +179,40 @@ def _compact(x: dict, media_type: str) -> dict:
         "vote_average": x.get("vote_average"),
         "vote_count": x.get("vote_count"),
     }
+
+
+def _texte(x: dict) -> dict:
+    return {"title": x.get("title") or x.get("name") or "",
+            "overview": (x.get("overview") or "")[:400]}
+
+
+def lokal(e: dict, sprache: str | None = None) -> dict:
+    """Ein TMDB-Eintrag mit Titel und Kurzinhalt in ``sprache`` (ohne Angabe
+    texte.aktuell()). Fehlt der Kurzinhalt in der Sprache, gilt der einer
+    anderen - besser als keiner; fehlt alles, bleibt der gespeicherte.
+    ``texte`` bleibt am Eintrag (missing._pool prueft daran, ob die Liste
+    schon uebersetzt ist)."""
+    sprache = texte.normalisieren(sprache) or texte.aktuell()
+    alle = e.get("texte") or {}
+    eigen = alle.get(sprache) or {}
+    out = dict(e)
+    if eigen.get("title"):
+        out["title"] = eigen["title"]
+    inhalt = eigen.get("overview") or next(
+        (t.get("overview") for sp, t in alle.items() if sp != sprache and t.get("overview")), "")
+    if inhalt:
+        out["overview"] = inhalt
+    return out
+
+
+def _alle_sprachen(items: list[dict]) -> bool:
+    """Hat die gespeicherte Liste Texte in jeder Oberflaechensprache? Listen
+    von vor der Uebersetzung haben keine und werden einmal neu geholt.
+    Genuegen muss ein Eintrag je Sprache: TMDB liefert nicht zu jedem Titel
+    jeden Text, und sonst kaeme dieselbe Liste jede Nacht wieder."""
+    if not items:
+        return True
+    return all(any(sp in (it.get("texte") or {}) for it in items) for sp in texte.SPRACHEN)
 
 
 def _cached(tmdb_id: str, media_type: str) -> tuple[list[dict] | None, bool]:
@@ -214,6 +273,24 @@ def fetch_recommendations(tmdb_id: str, media_type: str) -> list[dict] | None:
         log.warning("TMDB %s/%s fehlgeschlagen: %s", media_type, tmdb_id, e)
         return None
     items = [_compact(x, media_type) for x in data.get("results", [])]
+    for it, x in zip(items, data.get("results", [])):
+        it["texte"] = {texte.STANDARD: _texte(x)}
+    # Dieselbe Liste in den anderen Sprachen, nur fuer die Texte. Scheitert ein
+    # Abruf, bleibt die Liste ohne diese Sprache (lokal() faellt zurueck) und
+    # der naechste Lauf holt sie erneut (_alle_sprachen).
+    for sprache in texte.SPRACHEN:
+        if sprache == texte.STANDARD or not items:
+            continue
+        try:
+            fremd = _get(f"/{media_type}/{tmdb_id}/recommendations", sprache=sprache)
+        except Exception as e:
+            log.warning("TMDB %s/%s (%s) fehlgeschlagen: %s", media_type, tmdb_id, sprache, e)
+            continue
+        je_id = {str(x.get("id")): x for x in fremd.get("results", [])}
+        for it in items:
+            x = je_id.get(it["tmdb_id"])
+            if x is not None:
+                it["texte"][sprache] = _texte(x)
     with get_session() as s:
         row = s.get(TmdbRecommendation, (tmdb_id, media_type))
         payload = json.dumps(items, ensure_ascii=False)
@@ -336,8 +413,8 @@ def refresh_seeds() -> dict:
 
     fetched = fresh = failed = 0
     for media_type, tmdb_id in sorted(wanted):
-        _items, is_fresh = _cached(tmdb_id, media_type)
-        if is_fresh:
+        items, is_fresh = _cached(tmdb_id, media_type)
+        if is_fresh and _alle_sprachen(items):
             fresh += 1
             continue
         if fetch_recommendations(tmdb_id, media_type) is None:

@@ -6,10 +6,10 @@ Groq, OpenRouter, DeepSeek, ArliAI und die lokalen Server (LM Studio, vLLM,
 llama.cpp). Fuer sie reicht deshalb eine Adresse und ein Schluessel. Eigene
 Wege brauchen nur zwei:
 
-  * **Anthropic** hat ein eigenes Format (``/messages``, Systemtext getrennt,
-    Schluessel im Kopf ``x-api-key``). Anthropic bietet zwar auch eine
-    OpenAI-Schicht an, nennt sie aber ausdruecklich nicht fuer den Dauerbetrieb
-    gedacht.
+  * **Anthropic** (Claude) hat ein eigenes Format und wird ueber Anthropics
+    offizielles Python-SDK angesprochen (claude_anbieter.py). Anthropic bietet
+    zwar auch eine OpenAI-Schicht an, nennt sie aber ausdruecklich nicht fuer
+    den Dauerbetrieb gedacht.
   * **Ollama** wird ueber seine eigene API angesprochen, weil nur die das
     Kontextfenster (``num_ctx``) setzen laesst. Ohne das faellt Ollama auf
     4096 Tokens zurueck und vergisst die Formatvorgaben im Prompt.
@@ -47,12 +47,14 @@ PRESETS: list[dict] = [
     {"id": "anthropic", "name": "Anthropic (Claude)", "api": "anthropic",
      "url": "https://api.anthropic.com/v1", "schluessel": "pflicht",
      "chat": True, "einbettung": False, "kontext": 200000,
-     "hinweis": "Kein eigener Einbettungsdienst; dafuer z. B. Voyage AI nehmen",
-     "hinweis_en": "No embedding service of its own; use e.g. Voyage AI for that"},
+     "hinweis": "Modell z. B. claude-opus-5-5, claude-sonnet-5-5 oder claude-haiku-5-5. "
+                "Kein eigener Einbettungsdienst; dafür z. B. Voyage AI nehmen",
+     "hinweis_en": "Model e.g. claude-opus-5-5, claude-sonnet-5-5 or claude-haiku-5-5. "
+                   "No embedding service of its own; use e.g. Voyage AI for that"},
     {"id": "google", "name": "Google Gemini", "api": "openai",
      "url": "https://generativelanguage.googleapis.com/v1beta/openai", "schluessel": "pflicht",
      "chat": True, "einbettung": True, "kontext": 1000000,
-     "hinweis": "Schluessel aus Google AI Studio; Einbettung z. B. gemini-embedding-001",
+     "hinweis": "Schlüssel aus Google AI Studio; Einbettung z. B. gemini-embedding-001",
      "hinweis_en": "Key from Google AI Studio; embedding e.g. gemini-embedding-001"},
     {"id": "mistral", "name": "Mistral AI", "api": "openai",
      "url": "https://api.mistral.ai/v1", "schluessel": "pflicht",
@@ -65,7 +67,7 @@ PRESETS: list[dict] = [
     {"id": "openrouter", "name": "OpenRouter", "api": "openai",
      "url": "https://openrouter.ai/api/v1", "schluessel": "pflicht",
      "chat": True, "einbettung": False, "kontext": 32768,
-     "hinweis": "Viele Modelle unter einem Schluessel",
+     "hinweis": "Viele Modelle unter einem Schlüssel",
      "hinweis_en": "Many models under one key"},
     {"id": "groq", "name": "Groq", "api": "openai",
      "url": "https://api.groq.com/openai/v1", "schluessel": "pflicht",
@@ -121,7 +123,7 @@ PRESETS: list[dict] = [
      "url": "http://localhost:11434", "schluessel": "optional",
      "chat": True, "einbettung": True, "kontext": 8192,
      "hinweis": "Im Container ist localhost der Container selbst — "
-                "die Adresse des Rechners angeben, auf dem Ollama laeuft",
+                "die Adresse des Rechners angeben, auf dem Ollama läuft",
      "hinweis_en": "Inside the container, localhost is the container itself — "
                    "enter the address of the machine running Ollama"},
     {"id": "lmstudio", "name": "LM Studio", "api": "openai",
@@ -138,8 +140,6 @@ PRESETS: list[dict] = [
 ]
 
 _NACH_ID = {p["id"]: p for p in PRESETS}
-
-ANTHROPIC_VERSION = "2023-06-01"
 
 # Felder, die es je Sprache gibt (``<feld>_<sprache>`` neben dem deutschen).
 _SPRACHFELDER = ("name", "hinweis")
@@ -218,9 +218,49 @@ class Verbindung:
         # Anzeigename in der Sprache der Anfrage ("Andere ..." / "Other ...").
         return anzeigename(self.anbieter)
 
+    @property
+    def dienst(self) -> str:
+        # Fuer Personen ohne Admin-Rechte, siehe dienstname().
+        return dienstname(self.anbieter, self.url)
+
 
 def preset(anbieter_id: str) -> dict | None:
     return _NACH_ID.get(anbieter_id or "")
+
+
+def dienstname(anbieter_id: str, url: str = "", sprache: str | None = None) -> str:
+    """Name fuer Personen ohne Admin-Rechte: wohin gehen die Daten?
+
+    Bei "Andere (OpenAI-kompatibel)" sagte der Vorlagenname das nicht - im
+    Test stand beim Kennenlernen woertlich "Andere (OpenAI-kompatibel)".
+    Dann die Domain des Dienstes ("nvidia.com"), nie Adresse, Port oder
+    Pfad; ein Server im Heimnetz (IP, localhost, .local/.lan/.home) heisst
+    nur so."""
+    if (anbieter_id or "") != "custom" or not url:
+        return anzeigename(anbieter_id, sprache)
+    if im_heimnetz(url):
+        return texte.waehle(_T_DIENST, "heimnetz", sprache)
+    teile = _host(url).split(".")
+    return ".".join(teile[-2:]) if len(teile) >= 2 else _host(url)
+
+
+def _host(url: str) -> str:
+    from urllib.parse import urlparse
+    return (urlparse(url if "://" in url else f"http://{url}").hostname or "").lower().strip(".")
+
+
+def im_heimnetz(url: str) -> bool:
+    """IP-Adresse, localhost oder ein Name auf .local/.lan/.home/.internal."""
+    host = _host(url or "")
+    teile = [t for t in host.split(".") if t]
+    return (not teile or ":" in host or all(t.isdigit() for t in teile)
+            or teile[-1] in ("local", "lan", "home", "internal", "localhost"))
+
+
+_T_DIENST = {
+    "de": {"heimnetz": "Heimserver"},
+    "en": {"heimnetz": "home server"},
+}
 
 
 def verbindung(abschnitt: dict) -> Verbindung | None:
@@ -239,11 +279,10 @@ def verbindung(abschnitt: dict) -> Verbindung | None:
 
 
 def kopfzeilen(v: Verbindung) -> dict:
+    # Claude laeuft ueber das SDK (claude_anbieter.py), das seine Kopfzeilen
+    # selbst setzt.
     h = {"Content-Type": "application/json"}
-    if v.api == "anthropic":
-        h["x-api-key"] = v.schluessel
-        h["anthropic-version"] = ANTHROPIC_VERSION
-    elif v.schluessel:
+    if v.schluessel:
         if v.auth == "api-key":
             h["api-key"] = v.schluessel
         else:
@@ -268,12 +307,13 @@ def fehlertext(v: Verbindung, status: int, text: str) -> str:
 def modelle(v: Verbindung, timeout: float = 20.0) -> list[str]:
     """Namen der Modelle, die der Anbieter anbietet. Fuer die Vorschlagsliste
     im Formular — eingeben laesst sich trotzdem jeder Name."""
+    if v.api == "anthropic":
+        import claude_anbieter
+        return claude_anbieter.modelle(v, timeout)
     try:
         with httpx.Client(timeout=timeout) as c:
             if v.api == "ollama":
                 r = c.get(f"{v.url}/api/tags", headers=kopfzeilen(v))
-            elif v.api == "anthropic":
-                r = c.get(f"{v.url}/models", headers=kopfzeilen(v), params={"limit": 1000})
             else:
                 r = c.get(f"{v.url}/models", headers=kopfzeilen(v))
     except httpx.HTTPError as e:

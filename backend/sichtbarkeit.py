@@ -15,10 +15,16 @@ verlaesslichste Quelle und landen hier als "sichtbare Menge" je Person und
 Typ (Tabellen SichtbarerTitel / SichtbarkeitStand).
 
 Regeln:
-  * Ohne gespeicherte Menge gilt kein Filter - wie bis 1.0.0. Das betrifft
-    nur die Zeit zwischen Update und erstem Sync dieser Person.
+  * Ohne gespeicherte Menge ist fuer diese Person alles dieses Typs
+    verborgen. Bis 1.2.0 galt dann gar kein Filter: scheiterte bei der ersten
+    Anmeldung der Abgleich mit Jellyfin, sah ein neues Konto bis zum naechsten
+    gelungenen Sync auch gesperrte Titel (Daten, Poster, Empfehlungen;
+    abspielen liess Jellyfin sie nie). Jetzt steht die Seite bis dahin leer
+    mit einem Hinweis, und der Abgleich wird nachgeholt (main.py,
+    ``abgleich_ausstehend``). Lieber kurz nichts als kurz zu viel.
   * Filme und Serien getrennt: ist nur eine der beiden Mengen gespeichert
-    (etwa weil der Serien-Sync scheiterte), wird nur dieser Typ gefiltert.
+    (etwa weil der Serien-Sync scheiterte), sind nur die Titel des anderen
+    Typs verborgen.
   * Folgen gelten als sichtbar, wenn ihre Serie sichtbar ist. Eigene
     Freigaben einzelner Folgen kennt CinematekAI nicht.
   * Was bei gespeicherter Menge NICHT darin steht, ist verborgen - auch ein
@@ -39,16 +45,19 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from typing import Iterable, Optional
 
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlmodel import select, delete
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
+from sqlmodel import select, delete, or_
 
-from database import (get_session, Movie, Series, Episode, User, ChatPreload,
-                      SichtbarerTitel, SichtbarkeitStand)
+from database import (get_session, Movie, Series, Episode, User, ChatMessage, ChatPreload,
+                      RecommendationCache, SichtbarerTitel, SichtbarkeitStand)
 
 log = logging.getLogger("cinematekai.sichtbarkeit")
 
@@ -76,27 +85,41 @@ def _kanonisch(item_id) -> str:
 class Sicht:
     """Die sichtbaren Titel EINER Person, einmal je Anfrage geladen.
 
-    ``filme`` / ``serien``: Menge der erlaubten IDs, oder ``None`` = fuer
-    diesen Typ ist (noch) nichts gespeichert, also kein Filter. ``aktiv`` ist
+    ``filme`` / ``serien``: Menge der erlaubten IDs, oder ``None`` = kein
+    Filter. ``None`` gibt es nur ohne Person (``ohne_filter``); fuer ein
+    Konto ohne gespeicherte Menge ist sie leer, es sieht also nichts
+    (``fehlt`` nennt dann die Typen, deren Abgleich aussteht). ``aktiv`` ist
     falsch, wenn gar kein Filter greift - dann geben alle Methoden alles frei
-    und ``verborgen()`` ist leer, die Ergebnisse bleiben also Stueck fuer
-    Stueck dieselben wie vor 1.0.1.
+    und ``verborgen()`` ist leer.
     """
 
-    __slots__ = ("user_id", "filme", "serien", "_verborgen")
+    __slots__ = ("user_id", "filme", "serien", "fehlt", "geladen_um", "_verborgen")
 
     def __init__(self, user_id: Optional[int],
                  filme: Optional[frozenset] = None,
-                 serien: Optional[frozenset] = None):
+                 serien: Optional[frozenset] = None,
+                 fehlt: frozenset = frozenset(),
+                 geladen_um: Optional[datetime] = None):
         self.user_id = user_id
         self.filme = filme
         self.serien = serien
+        self.fehlt = fehlt
+        # Wann die Mengen gelesen wurden: so alt ist, was eine Berechnung mit
+        # dieser Sicht weiss (berechnungsbeginn).
+        self.geladen_um = geladen_um or datetime.utcnow()
         # (Filme, Serien, Folgen), die verborgen sind - erst bei Bedarf berechnet.
         self._verborgen: Optional[tuple[frozenset, frozenset, frozenset]] = None
 
     @property
     def aktiv(self) -> bool:
         return self.filme is not None or self.serien is not None
+
+    @property
+    def ausstehend(self) -> bool:
+        """Fehlt fuer mindestens einen Typ der Abgleich mit Jellyfin? Dann
+        ist dieser Typ ganz verborgen, und was jetzt berechnet wird, gehoert
+        nicht in einen Zwischenspeicher."""
+        return bool(self.fehlt)
 
     def film(self, movie_id) -> bool:
         return self.filme is None or movie_id in self.filme
@@ -244,17 +267,62 @@ def mit_sicht(fn):
 
 
 def _aus_db(user_id: int) -> Sicht:
+    geladen_um = datetime.utcnow()      # vor dem Lesen, siehe berechnungsbeginn
     with get_session() as s:
         typen = {st.media_type for st in s.exec(
             select(SichtbarkeitStand).where(SichtbarkeitStand.user_id == user_id)).all()}
-        if not typen:
-            return Sicht(user_id)
         zeilen = s.exec(
             select(SichtbarerTitel.item_id, SichtbarerTitel.media_type)
-            .where(SichtbarerTitel.user_id == user_id)).all()
-    filme = frozenset(i for i, t in zeilen if t == FILM) if FILM in typen else None
-    serien = frozenset(i for i, t in zeilen if t == SERIE) if SERIE in typen else None
-    return Sicht(user_id, filme, serien)
+            .where(SichtbarerTitel.user_id == user_id)).all() if typen else []
+    # Ohne Stand eine leere Menge statt None: verborgen, nicht ungefiltert.
+    filme = frozenset(i for i, t in zeilen if t == FILM) if FILM in typen else frozenset()
+    serien = frozenset(i for i, t in zeilen if t == SERIE) if SERIE in typen else frozenset()
+    return Sicht(user_id, filme, serien, frozenset(t for t in _TYPEN if t not in typen), geladen_um)
+
+
+def ausstehend(user_id: int) -> frozenset:
+    """Typen ("movie", "series"), fuer die bei dieser Person noch kein
+    Abgleich gespeichert ist - eine kleine Abfrage, fuer /auth/me, den
+    Vorlauf und den Chat."""
+    with get_session() as s:
+        typen = set(s.exec(select(SichtbarkeitStand.media_type)
+                           .where(SichtbarkeitStand.user_id == user_id)).all())
+    return frozenset(t for t in _TYPEN if t not in typen)
+
+
+def verborgene_namen(user_id: int) -> set[str]:
+    """Namen der Filme und Serien des Katalogs, die die Person nicht sehen
+    darf. Fuer Texte, die Titel aus ihrer Historie nur beim Namen fuehren
+    ("Fans von ..." aus den TMDB-Empfehlungen): ein Titel, dessen Freigabe
+    entzogen wurde, soll dort nicht mehr auftauchen. Ein gleichnamiger
+    sichtbarer Titel faellt dabei mit heraus - lieber einmal zu vorsichtig."""
+    verborgen = laden(user_id).verborgen()
+    if not verborgen:
+        return set()
+    with get_session() as s:
+        return ({n for i, n in s.exec(select(Movie.id, Movie.name)).all() if i in verborgen}
+                | {n for i, n in s.exec(select(Series.id, Series.name)).all() if i in verborgen})
+
+
+def nichts_abgeglichen(user_id: int) -> bool:
+    """Fehlt der Abgleich fuer Filme UND Serien? Dann kennt die Person keinen
+    einzigen Titel (Chat). Fehlt nur einer, ist nur dieser Typ verborgen."""
+    return ausstehend(user_id) == frozenset(_TYPEN)
+
+
+def abgleichen(user_id: int, media_type: str) -> dict:
+    """Nur die sichtbare Menge EINES Typs einer Person neu von Jellyfin holen -
+    die leichte Abfrage des Auffrischens (nur IDs), ohne Sehstand und
+    Serienfortschritt. Rueckfall, wenn der volle Sync beim Nachholen scheitert
+    (der Serien-Sync fragt Folgenzahlen mit ab und laeuft bei grossen
+    Bibliotheken eher in eine Zeitueberschreitung). Wirft bei Fehlern."""
+    from jellyfin import fetch_sichtbare_ids
+    with get_session() as s:
+        u = s.get(User, user_id)
+        jf_id = u.jellyfin_user_id if u else None
+    if not jf_id:
+        return {"sichtbar": 0, "neu": 0, "weg": 0, "neu_verborgen": 0}
+    return speichern(user_id, media_type, fetch_sichtbare_ids(jf_id, _JELLYFIN_TYP[media_type]))
 
 
 def darf_sehen(user_id: int, item_id: str) -> bool:
@@ -265,17 +333,14 @@ def darf_sehen(user_id: int, item_id: str) -> bool:
     Bild-Proxy laeuft fuer jedes Poster einer Liste einmal, die ganze Menge
     je Bild zu laden waere reine Verschwendung.
 
-    Eine ID, die bei aktivem Filter weder sichtbar noch ein Film, eine Serie
-    oder eine Folge des Katalogs ist, wird abgelehnt: worueber nichts bekannt
-    ist, gibt es auch keinen Grund, es herauszugeben.
+    Sichtbar ist nur, was in der gespeicherten Menge steht, und eine Folge,
+    deren Serie darin steht. Alles andere wird abgelehnt - ein gesperrter
+    Titel, eine ID ausserhalb des Katalogs (worueber nichts bekannt ist, gibt
+    es auch keinen Grund, es herauszugeben) und jeder Titel eines Typs, fuer
+    den der Abgleich noch aussteht (dafuer gibt es keine Zeilen).
     """
     iid = _kanonisch(item_id)
     with get_session() as s:
-        typen = {st.media_type for st in s.exec(
-            select(SichtbarkeitStand).where(SichtbarkeitStand.user_id == user_id)).all()}
-        if not typen:
-            return True
-
         def sichtbar(i: str) -> bool:
             return s.exec(select(SichtbarerTitel.item_id).where(
                 SichtbarerTitel.user_id == user_id,
@@ -283,14 +348,115 @@ def darf_sehen(user_id: int, item_id: str) -> bool:
 
         if sichtbar(iid):
             return True
-        if s.get(Movie, iid) is not None:
-            return FILM not in typen
-        if s.get(Series, iid) is not None:
-            return SERIE not in typen
         ep = s.get(Episode, iid)
-        if ep is not None:
-            return SERIE not in typen or sichtbar(ep.series_id)
+        return ep is not None and sichtbar(ep.series_id)
+
+
+# --- Zwischenspeicher verworfen: fuer Auftraege, die gerade rechnen ---------
+# Wird einer Person ein Titel entzogen, verwirft speichern ihre
+# zwischengespeicherten Empfehlungen. Ein Auftrag, der VORHER angefangen hat
+# (Kurator, Begruendung des Modells, "Fehlt in deiner Sammlung", Gemeinsam -
+# oft Minuten), wuerde danach sonst den alten Stand wieder hineinschreiben,
+# samt freiem Text, der den Titel nennt. Er merkt sich deshalb, wann er
+# angefangen hat (berechnungsbeginn), und schreibt nicht, wenn seither
+# verworfen wurde - dasselbe Muster wie chat_engine.vorlauf_verworfen_seit.
+# Nur im Speicher: ein Neustart beendet auch alle laufenden Auftraege.
+#
+# Damit nichts durch die Ritzen faellt, gilt auf beiden Seiten eine feste
+# Reihenfolge. Wer verwirft, committet und setzt die Markierung unter
+# derselben Sperre, unter der geprueft wird (commit_und_verwerfen). Wer
+# schreibt, schreibt zuerst, prueft dann und committet erst danach
+# (festschreiben): das Schreiben holt die Schreibsperre der Datenbank, ein
+# Verwerfen ist in dem Moment also entweder ganz durch - dann steht die
+# Markierung schon - oder hat noch gar nicht geschrieben und loescht den
+# neuen Stand gleich mit. Pruefte man vor dem Schreiben, koennte das
+# Schreiben hinter dem Loeschen landen.
+_verworfen_um: dict[int, datetime] = {}
+_verworfen_sperre = threading.Lock()
+
+
+def zwischenspeicher_verwerfen_merken(user_id: int) -> None:
+    with _verworfen_sperre:
+        _verworfen_um[user_id] = datetime.utcnow()
+
+
+def commit_und_verwerfen(s, user_id: int) -> None:
+    """Session committen, die den Zwischenspeicher einer Person loescht
+    (Entzug, Konto entfernt), und unter derselben Sperre als verworfen
+    markieren. Wer danach prueft (zwischenspeicher_veraltet), sieht die
+    Markierung sicher - auch ein Schreiber, der in genau diesem Moment auf
+    die Datenbank gewartet hat."""
+    with _verworfen_sperre:
+        s.commit()
+        _verworfen_um[user_id] = datetime.utcnow()
+
+
+def berechnungsbeginn() -> datetime:
+    """Beginn einer Berechnung fuer zwischenspeicher_veraltet: jetzt - oder,
+    haelt der Aufruf schon eine Sicht fest (mit_sicht, fuer_aufruf), der
+    Zeitpunkt, an dem sie geladen wurde. So alt ist, was die Berechnung ueber
+    die Sichtbarkeit weiss; ein spaeterer Beginn liesse einen Entzug
+    zwischen Laden und Beginn unbemerkt."""
+    jetzt = datetime.utcnow()
+    vorhanden = _im_aufruf.get()
+    return min(jetzt, vorhanden.geladen_um) if vorhanden is not None else jetzt
+
+
+def festschreiben(s, schluessel: str, beginn: Optional[datetime]) -> bool:
+    """Was die Session fuer ``schluessel`` geschrieben hat, committen - ausser,
+    der Zwischenspeicher der Person wurde seit ``beginn`` verworfen: dann
+    Rollback und ``False``. Erst schreiben (flush), dann pruefen, dann
+    committen; warum in dieser Reihenfolge, steht oben."""
+    try:
+        s.flush()
+    except StaleDataError:
+        # Die Zeile, die der Schreiber aendern wollte, hat inzwischen jemand
+        # geloescht - ein Entzug oder ein anderes Verwerfen, waehrend der
+        # Schreiber auf die Datenbank wartete. Nicht wieder anlegen.
+        s.rollback()
+        log.info("Zwischenspeicher %s nicht geschrieben: inzwischen verworfen", schluessel)
         return False
+    except IntegrityError:
+        # Ein anderer Schreiber hat den Schluessel inzwischen angelegt. Ist
+        # dieser Stand ohnehin veraltet, still verwerfen; sonst wie bisher.
+        s.rollback()
+        if zwischenspeicher_veraltet(schluessel, beginn):
+            log.info("Zwischenspeicher %s nicht geschrieben: seit Beginn der Berechnung verworfen",
+                     schluessel)
+            return False
+        raise
+    if zwischenspeicher_veraltet(schluessel, beginn):
+        s.rollback()
+        log.info("Zwischenspeicher %s nicht geschrieben: seit Beginn der Berechnung verworfen",
+                 schluessel)
+        return False
+    s.commit()
+    return True
+
+
+def konten_im_schluessel(schluessel: str) -> list[int]:
+    """Konto-IDs in einem Schluessel des Zwischenspeichers: ``u:<id>:...``
+    (recommendations, missing) und ``gemeinsam:<sprache>:-<a>-<b>-:...``
+    (gemeinsam._cache_schluessel). Andere Schluessel gehoeren niemandem."""
+    teile = (schluessel or "").split(":")
+    if teile[0] == "u" and len(teile) > 1:
+        roh = [teile[1]]
+    elif teile[0] == "gemeinsam" and len(teile) > 2:
+        roh = [x for x in teile[2].split("-") if x]
+    else:
+        roh = []
+    return [int(x) for x in roh if x.isdigit()]
+
+
+def zwischenspeicher_veraltet(schluessel: str, beginn: Optional[datetime]) -> bool:
+    """Wurde der Zwischenspeicher einer Person aus ``schluessel`` verworfen,
+    seit ``beginn`` (Start der Berechnung)? Gleich zaehlt mit - die Uhr
+    springt unter Windows nur alle rund 15 ms; im Zweifel lieber neu rechnen."""
+    if beginn is None:
+        return False
+    with _verworfen_sperre:
+        stand = [_verworfen_um.get(uid) for uid in konten_im_schluessel(schluessel)]
+    return any(t is not None and t >= beginn for t in stand)
 
 
 def speichern(user_id: int, media_type: str, ids: Iterable[str]) -> dict:
@@ -303,13 +469,26 @@ def speichern(user_id: int, media_type: str, ids: Iterable[str]) -> dict:
     Nacht) die Tabelle nicht umschichtet. Was nicht mehr geliefert wird,
     faellt heraus - so verschwindet ein entzogener Titel beim naechsten Sync.
 
-    Wird dabei ein Titel des Katalogs neu verborgen (Freigabe entzogen, oder
-    der erste Abgleich nach dem Update findet gesperrte Titel), fallen die
-    vorberechneten Chat-Antworten dieser Person weg: es ist freier Text, der
-    sich nicht nachtraeglich filtern laesst, und er koennte genau diesen
-    Titel nennen. Die Knoepfe fragen dann live, bis der naechste Vorlauf
-    nachzieht. Empfehlungen im Zwischenspeicher bleiben stehen; die filtert
-    das Ausliefern (siehe recommendations).
+    Wird dabei ein Titel des Katalogs neu verborgen (Freigabe entzogen),
+    fallen die vorberechneten Chat-Antworten und die zwischengespeicherten
+    Empfehlungen dieser Person weg, samt den Begruendungen von "Gemeinsam
+    schauen", in denen sie steckt. Das Ausliefern filtert zwar die Titel
+    selbst, aber nicht den freien Text daneben - Tagesauswahl ("Fans von
+    ..."), Begruendungen des Modells, "Fehlt in deiner Sammlung" - und der
+    koennte genau diesen Titel nennen. Neu berechnet ist schnell; ein
+    entzogener Titel ist selten. Aus demselben Grund faellt der Chatverlauf
+    weg (er geht in jede neue Anfrage ein), und Auftraege, die gerade
+    rechnen, schreiben ihren alten Stand nicht mehr zurueck
+    (zwischenspeicher_veraltet, chat_engine.vorlauf_verworfen_seit).
+
+    Der erste Abgleich eines Typs verwirft dasselbe ausser dem Chatverlauf:
+    bis dahin war dieser Typ ganz verborgen, alles Gespeicherte ("Keine
+    passenden Titel") ist also ein leerer Stand, den das Ausliefern nicht
+    wieder auffuellen kann.
+
+    Gibt es das Konto nicht (mehr), wird nichts geschrieben, und die
+    Rueckgabe sagt es (``konto_fehlt``): der Sync, der gerade dafuer lief,
+    hoert dann auf, statt Sehverlauf fuer ein entferntes Konto anzulegen.
     """
     if media_type not in _TYPEN:
         raise ValueError(f"unbekannter Typ {media_type!r}")
@@ -317,14 +496,28 @@ def speichern(user_id: int, media_type: str, ids: Iterable[str]) -> dict:
     neu.discard("")
     katalog_tabelle = Movie if media_type == FILM else Series
     with get_session() as s:
+        # Ein Abgleich, der laenger lief, als das Konto existierte (Konto
+        # waehrenddessen entfernt), schreibt nichts. Die ID wird seit 1.2.0
+        # nie neu vergeben (Migration 10); was liegen bliebe, raeumte
+        # konten.reste_entfernen nachts weg - es entsteht aber gar nicht erst.
+        if s.get(User, user_id) is None:
+            log.info("Sichtbarkeit user=%s: Konto gibt es nicht (mehr), nichts gespeichert", user_id)
+            return {"sichtbar": 0, "neu": 0, "weg": 0, "neu_verborgen": 0, "konto_fehlt": True}
         alt = set(s.exec(select(SichtbarerTitel.item_id).where(
             SichtbarerTitel.user_id == user_id,
             SichtbarerTitel.media_type == media_type)).all())
         stand = s.get(SichtbarkeitStand, (user_id, media_type))
+        erster = stand is None
         katalog = set(s.exec(select(katalog_tabelle.id)).all())
-        # Vorher galt ohne Stand gar kein Filter, also war nichts verborgen.
-        vorher_verborgen = (katalog - alt) if stand is not None else set()
+        # Ohne Stand war dieser Typ ganz verborgen (siehe _aus_db).
+        vorher_verborgen = katalog if erster else (katalog - alt)
         neu_verborgen = (katalog - neu) - vorher_verborgen
+        verwerfen = bool(neu_verborgen or erster)
+        if verwerfen:
+            # Schon jetzt merken, vor dem ersten Schreiben - und nach dem
+            # Commit noch einmal (commit_und_verwerfen). Wer dazwischen
+            # anfaengt zu rechnen, liest noch den alten Stand.
+            zwischenspeicher_verwerfen_merken(user_id)
         weg = sorted(alt - neu)
         dazu = sorted(neu - alt)
         for start in range(0, len(weg), _STUECK):
@@ -345,15 +538,45 @@ def speichern(user_id: int, media_type: str, ids: Iterable[str]) -> dict:
                .values(user_id=user_id, media_type=media_type, anzahl=len(neu), synced_at=jetzt)
                .on_conflict_do_update(index_elements=["user_id", "media_type"],
                                       set_={"anzahl": len(neu), "synced_at": jetzt}))
-        if neu_verborgen:
+        if verwerfen:
             s.exec(delete(ChatPreload).where(ChatPreload.user_id == user_id))
-        s.commit()
+            s.exec(delete(RecommendationCache).where(or_(
+                # Derselbe Schluessel-Anfang wie recommendations.invalidate_user_cache.
+                RecommendationCache.key.like(f"u:{user_id}:%"),
+                # Begruendungen von "Gemeinsam schauen" (gemeinsam._cache_schluessel).
+                RecommendationCache.key.like(f"gemeinsam:%-{user_id}-%"))))
+        if neu_verborgen:
+            # Auch der Chatverlauf (24 h): er steht in /chat/history und geht
+            # in jede neue Anfrage als Gespraechsverlauf ein - eine fruehere
+            # Antwort koennte den Titel nennen. Beim ersten Abgleich nicht:
+            # bis dahin war der Typ ganz verborgen, der Chat kannte ihn nicht
+            # (Verlauf von vor 1.2.0, als das noch nicht galt, verwirft
+            # Migration 11).
+            # Eine Antwort, die das Modell gerade schreibt, schreibt danach
+            # ins Leere: die ID ihrer Zeile wird nie neu vergeben (Migration
+            # 11), _append_chunk findet sie nicht mehr.
+            s.exec(delete(ChatMessage).where(ChatMessage.user_id == user_id))
+        if verwerfen:
+            commit_und_verwerfen(s, user_id)
+        else:
+            s.commit()
+    if verwerfen:
+        # Markiert die Antworten als verworfen: ein Vorlauf, der gerade fuer
+        # die Person rechnet, speichert sein Ergebnis dann nicht mehr.
+        try:
+            from chat_engine import vorlauf_verwerfen
+            vorlauf_verwerfen(user_id)
+        except Exception as e:
+            log.warning("Vorberechnete Chat-Antworten user=%s nicht als verworfen markiert: %s", user_id, e)
+    if erster:
+        log.info("Sichtbarkeit user=%s %s: erster Abgleich, Zwischenspeicher verworfen",
+                 user_id, media_type)
     if weg or dazu:
         log.info("Sichtbarkeit user=%s %s: %d sichtbar (+%d -%d)",
                  user_id, media_type, len(neu), len(dazu), len(weg))
     if neu_verborgen:
-        log.info("Sichtbarkeit user=%s %s: %d Titel des Katalogs neu verborgen, "
-                 "vorberechnete Chat-Antworten verworfen",
+        log.info("Sichtbarkeit user=%s %s: %d Titel des Katalogs neu verborgen - Chatverlauf, "
+                 "vorberechnete Antworten und Zwischenspeicher verworfen",
                  user_id, media_type, len(neu_verborgen))
     return {"sichtbar": len(neu), "neu": len(dazu), "weg": len(weg),
             "neu_verborgen": len(neu_verborgen)}

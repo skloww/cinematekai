@@ -10,7 +10,11 @@ export default {
     inJellyfinAbspielen: 'In Jellyfin abspielen',
     details: 'Details',
     neuerVorschlag: 'Neuer Vorschlag',
+    andererVorschlag: 'Anderer Vorschlag',
+    nichtInteressiert: 'Nicht interessiert',
     ausblenden60: '60 Tage ausblenden',
+    handlungAuf: 'Handlung anzeigen',
+    handlungZu: 'Handlung ausblenden',
     tonAus: 'Ton aus',
     tonAn: 'Ton an',
     // Row
@@ -20,7 +24,9 @@ export default {
     // PosterCard
     gesehen: 'Gesehen',
     favorit: 'Favorit',
-    passung: 'Passung zu deinem Profil (0–100)',
+    passung: 'Passung zu deinem Geschmack (0–100 %)',
+    prozent: '{n} %',
+    passungProzent: '{n} % Passung',
     // SpotlightTile
     oeffnen: '{name} öffnen',
   },
@@ -32,7 +38,11 @@ export default {
     inJellyfinAbspielen: 'Play in Jellyfin',
     details: 'Details',
     neuerVorschlag: 'New suggestion',
+    andererVorschlag: 'Another suggestion',
+    nichtInteressiert: 'Not interested',
     ausblenden60: 'Hide for 60 days',
+    handlungAuf: 'Show plot',
+    handlungZu: 'Hide plot',
     tonAus: 'Mute',
     tonAn: 'Unmute',
     // Row
@@ -42,7 +52,9 @@ export default {
     // PosterCard
     gesehen: 'Watched',
     favorit: 'Favorite',
-    passung: 'Match with your profile (0–100)',
+    passung: 'Match with your taste (0–100 %)',
+    prozent: '{n}%',
+    passungProzent: '{n}% match',
     // SpotlightTile
     oeffnen: 'Open {name}',
   },

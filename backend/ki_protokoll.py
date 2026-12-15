@@ -28,6 +28,46 @@ AUFBEWAHRUNG_TAGE = 180
 _TEXT_MAX = 300
 
 
+def erstes_wort(modell: str, aufgaben: tuple[str, ...] = ("chat", "chat_vorschlaege"),
+                tage: int = 7) -> tuple[int, float | None]:
+    """Wie lange wartet man im Chat auf das erste Wort? ``(Anzahl, Median in
+    Sekunden)`` ueber die Versuche von ``modell`` in den letzten ``tage``
+    Tagen. Live-Fragen und Vorlauf zaehlen beide: es ist derselbe Prompt. Nur
+    dieses Modell, damit nach einem Wechsel (Cloud -> lokal) nicht die alten
+    Zahlen entscheiden. Ohne Messung ``(0, None)``.
+
+    Auch gescheiterte Versuche zaehlen, mit ihrer ganzen Dauer plus der
+    ueblichen Wartezeit auf den Rueckfall (dessen Median im selben Zeitraum).
+    Nur die gelungenen zu zaehlen, liess ein Hauptmodell, das oft haengt und
+    an den Rueckfall abgibt, schnell aussehen - gewartet hat man trotzdem."""
+    if not modell:
+        return 0, None
+    grenze = datetime.utcnow() - timedelta(days=tage)
+    try:
+        with get_session() as s:
+            zeilen = s.exec(select(LlmAufruf.modell, LlmAufruf.rolle, LlmAufruf.ok,
+                                   LlmAufruf.erstes_wort_ms, LlmAufruf.dauer_ms).where(
+                LlmAufruf.aufgabe.in_(aufgaben), LlmAufruf.zeit >= grenze,
+                LlmAufruf.rolle.in_(("haupt", "rueckfall")))).all()
+    except Exception as e:
+        log.warning("KI-Protokoll: erstes Wort nicht lesbar: %s", e)
+        return 0, None
+    rueckfall = [z[3] for z in zeilen
+                 if z[0] != modell and z[1] == "rueckfall" and z[2] and z[3] is not None]
+    zuschlag = statistics.median(rueckfall) if rueckfall else 0
+    werte = []
+    for m, _rolle, ok, erstes, dauer in zeilen:
+        if m != modell:
+            continue
+        if ok and erstes is not None:
+            werte.append(erstes)
+        elif not ok:
+            werte.append((dauer or 0) + zuschlag)
+    if not werte:
+        return 0, None
+    return len(werte), statistics.median(werte) / 1000
+
+
 def fehlerart(fehler: BaseException | str | None) -> str:
     """Kurze, gruppierbare Art eines Fehlers."""
     if fehler is None:
@@ -101,6 +141,86 @@ def aufraeumen(tage: int = AUFBEWAHRUNG_TAGE) -> int:
             s.exec(delete(LlmAufruf).where(LlmAufruf.zeit < grenze))
             s.commit()
     return len(alt)
+
+
+# Ab so vielen gescheiterten Versuchen des Hauptmodells in Folge warnt die
+# Admin-Seite. Anlass: Im Oktober 2026 schaltete ein Anbieter das Hauptmodell
+# ab, der Rueckfall sprang still ein - zwoelf Tage lang fiel es niemandem auf.
+# Drei, damit ein einzelner Haenger (Zeitueberschreitung am Abend) keinen
+# Alarm gibt.
+WARNUNG_AB = 3
+# Nur so viele der letzten Versuche werden gelesen; die Serie zaehlt danach
+# hoechstens bis hierhin ("50 oder mehr").
+_WARNUNG_FENSTER = 50
+
+
+def _hauptmodell() -> tuple[str, str]:
+    """(Anbieter, Modell) des eingerichteten Hauptmodells, sonst ("", "")."""
+    try:
+        import llm_client
+        h = llm_client._haupt()
+    except Exception:
+        h = None
+    if not h:
+        return "", ""
+    return h[0].anbieter, (h[1].get("model") or "").strip()
+
+
+def warnung(nur_ob: bool = False) -> dict | None:
+    """Scheitert das eingerichtete Hauptmodell gerade in Folge?
+
+    ``None``, solange der letzte Versuch gelang oder weniger als
+    ``WARNUNG_AB`` Versuche in Folge scheiterten. Sonst Modell, Anzahl, seit
+    wann, die haeufigste Fehlerart und ob der Rueckfall seither gelang. Ein
+    vom Nutzer abgebrochener Strom zaehlt weder als Fehler noch als Erfolg.
+    Nach einem Modellwechsel zaehlen nur die Versuche des neuen Modells.
+    ``nur_ob``: nur ja/nein (fuer /auth/me, das bei jedem Laden kommt).
+    Wirft nie."""
+    anbieter, modell = _hauptmodell()
+    if not modell:
+        return None
+    try:
+        with get_session() as s:
+            zeilen = s.exec(select(LlmAufruf).where(
+                LlmAufruf.rolle == "haupt", LlmAufruf.modell == modell,
+                LlmAufruf.fehlerart != "abgebrochen")
+                .order_by(LlmAufruf.id.desc())
+                .limit(WARNUNG_AB if nur_ob else _WARNUNG_FENSTER)).all()
+    except Exception as e:
+        log.warning("KI-Protokoll: Warnung nicht lesbar: %s", e)
+        return None
+    serie = []
+    for z in zeilen:
+        if z.ok:
+            break
+        serie.append(z)
+    if len(serie) < WARNUNG_AB:
+        return None
+    if nur_ob:
+        return {"modell": modell}
+    seit = serie[-1].zeit
+    try:
+        with get_session() as s:
+            rueckfall = s.exec(select(LlmAufruf.ok).where(
+                LlmAufruf.rolle == "rueckfall", LlmAufruf.zeit >= seit)).all()
+    except Exception:
+        rueckfall = []
+    try:
+        import llm_client
+        mit_rueckfall = llm_client._rueckfall() is not None
+    except Exception:
+        mit_rueckfall = False
+    return {
+        "modell": modell,
+        "anbieter": anbieter,
+        "in_folge": len(serie),
+        "mehr": len(serie) >= _WARNUNG_FENSTER,
+        "seit": seit.isoformat() + "Z",
+        "zuletzt": serie[0].zeit.isoformat() + "Z",
+        "fehlerart": Counter(z.fehlerart for z in serie).most_common(1)[0][0],
+        "rueckfall_eingerichtet": mit_rueckfall,
+        "rueckfall_ok": sum(1 for ok in rueckfall if ok),
+    }
 
 
 def _sekunden(ms_werte: list[int], anteil: float) -> float | None:

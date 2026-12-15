@@ -1,12 +1,23 @@
 <script>
   import { page } from '$app/stores';
+  import ZurueckLink from '$lib/components/ZurueckLink.svelte';
+  import NichtGefunden from '$lib/components/NichtGefunden.svelte';
+  import Ausgeblendet from '$lib/components/Ausgeblendet.svelte';
   import { goto } from '$app/navigation';
   import { t, sprache, locale, datum, genre as genreName } from '$lib/i18n.svelte.js';
+  import { dockKontext } from '$lib/chatdock.svelte.js';
+  import { stufe } from '$lib/stufen.js';
 
   let detail = $state(null);
+  /* Das Chat-Fenster (✦) weiss, welcher Film offen ist. */
+  $effect(() => dockKontext(detail?.movie?.name));
   let similar = $state([]);
   let loading = $state(true);
   let error = $state('');
+  /* Manche Filme fuehren ein Dutzend Produktionsfirmen — drei reichen,
+     der Rest auf Wunsch (Testbericht). */
+  const STUDIOS_KURZ = 3;
+  let studiosOffen = $state(false);
   let favPending = $state(false);
   let favError = $state('');
   /* favError haelt nur, WAS schiefging; der Text entsteht erst hier, damit er
@@ -25,10 +36,13 @@
   const toStars = (r) => (r == null ? 0 : Math.round(r / 2));
 
   async function setRating(stars) {
-    if (!detail || ratingPending) return;
-    const current = toStars(detail.watch_state.user_rating);
+    const current = toStars(detail?.watch_state?.user_rating);
     // Nochmal auf denselben Stern tippen = Bewertung zuruecknehmen.
-    const value = stars === current ? null : stars * 2;
+    await wertungSetzen(stars === current ? null : stars * 2);
+  }
+
+  async function wertungSetzen(value) {
+    if (!detail || ratingPending) return;
     const before = detail.watch_state.user_rating;
     ratingPending = true; favError = '';
     detail.watch_state.user_rating = value;
@@ -40,6 +54,10 @@
         body: JSON.stringify({ rating: value }),
       });
       if (!r.ok) throw new Error('HTTP ' + r.status);
+      /* Eine Wertung heisst "gesehen" (wie auf der Bewerten-Seite); das
+         Backend hat den Film dann in Jellyfin markiert. */
+      const antwort = await r.json().catch(() => ({}));
+      if (antwort.als_gesehen_markiert) detail.watch_state.played = true;
     } catch (e) {
       detail.watch_state.user_rating = before;
       favError = 'bewertung';
@@ -108,6 +126,7 @@
       const d = await r.json();
       if (meins !== lauf) return;
       detail = d;
+      studiosOffen = false;
     } catch (e) {
       if (meins !== lauf) return;
       error = String(e);
@@ -216,20 +235,23 @@
   const CIRC = 2 * Math.PI * R;
 </script>
 
-<svelte:head><title>{detail?.movie?.name ?? t('film.film')} — CinematekAI</title></svelte:head>
+<svelte:head><title>{detail?.movie?.name ?? (String(error ?? '').includes('404') ? t('film.nichtGefunden') : t('film.film'))} — CinematekAI</title></svelte:head>
 
 <div class="film" id="inhalt">
-  <a class="back" href="/movies">{t('film.zurueckZuFilmen')}</a>
+  <ZurueckLink href="/movies" label={t('film.zurueckZuFilmen')} />
 
   {#if loading}
     <div class="loading">{t('film.lade')}</div>
   {:else if error}
-    <div class="err">
-      {String(error).includes('404')
-        ? t('film.gibtEsNicht')
-        : t('film.nichtGeladen', { fehler: error })}
-      <a href="/movies">{t('film.zurFilmliste')}</a>
-    </div>
+    {#if String(error).includes('404')}
+      <NichtGefunden titel={t('film.nichtGefunden')} text={t('film.gibtEsNicht')}
+                     listeHref="/movies" listeText={t('film.zurFilmliste')} />
+    {:else}
+      <div class="err">
+        {t('film.nichtGeladen', { fehler: error })}
+        <a href="/movies">{t('film.zurFilmliste')}</a>
+      </div>
+    {/if}
   {:else if detail}
     <div class="backdrop" style="background-image: url(/api/image/{detail.movie.id}?type=Backdrop)">
       <div class="backdrop-fade"></div>
@@ -250,7 +272,9 @@
           {#each detail.movie.genres as g}
             <a class="tag" href={`/movies?genre=${encodeURIComponent(g)}`}>{genreName(g)}</a>
           {/each}
-          {#if detail.collection}
+          {#if detail.collection?.parts?.length > 1}
+            <a class="tag collection" href="#reihe">{t('film.reihe', { name: detail.collection.name })}</a>
+          {:else if detail.collection}
             <span class="tag collection">{t('film.reihe', { name: detail.collection.name })}</span>
           {/if}
         </div>
@@ -269,7 +293,7 @@
                     stroke-dashoffset={CIRC - (detail.match_score / 100) * CIRC}
                     transform="rotate(-90 60 60)"/>
             <text x="60" y="58" text-anchor="middle" fill="#eee" font-size="28" font-weight="700">
-              {detail.match_score}
+              {detail.match_score}<tspan font-size="15" dx="2">%</tspan>
             </text>
             <text x="60" y="78" text-anchor="middle" fill="#888" font-size="11">
               {t('film.match')}
@@ -301,6 +325,10 @@
               </div>
               {#if detail.watch_state.user_rating != null}
                 <span class="rating-value">{detail.watch_state.user_rating}/10</span>
+                <!-- Das Zuruecknehmen per zweitem Klick auf denselben Stern
+                     fand niemand - deshalb zusaetzlich ein sichtbarer Knopf. -->
+                <button class="rating-weg" disabled={ratingPending}
+                        onclick={() => wertungSetzen(null)}>{t('film.wertungEntfernen')}</button>
               {/if}
             </div>
           </div>
@@ -330,11 +358,15 @@
         {#if favFehlerText}
           <div class="fav-error">{favFehlerText}</div>
         {/if}
+        {#if detail.watch_state.dismissed_until}
+          <Ausgeblendet id={detail.movie.id} bis={detail.watch_state.dismissed_until}
+                        onWieder={() => (detail.watch_state.dismissed_until = null)} />
+        {/if}
 
         <!-- Fortschritt in der Filmreihe. Die Startseite zeigt das in
              „Weiterschauen" laengst; hier stand bisher nur der Reihen-Name. -->
         {#if detail.collection?.parts?.length > 1}
-          <section class="coll-progress">
+          <section class="coll-progress" id="reihe">
             <div class="coll-head">
               <h2>{detail.collection.name}</h2>
               <span class="coll-count">
@@ -354,7 +386,13 @@
                 </li>
               {/each}
             </ol>
-            {#if detail.collection.next_unwatched}
+            <!-- Ist der offene Teil genau dieser Film, zeigte der Link auf die
+                 Seite selbst. Dann ein Satz statt eines Links ins Leere. -->
+            {#if detail.collection.next_unwatched
+                 && (detail.collection.next_unwatched.is_current
+                     || detail.collection.next_unwatched.id === detail.movie.id)}
+              <div class="coll-next hier">{t('film.naechsterTeilHier')}</div>
+            {:else if detail.collection.next_unwatched}
               <a class="coll-next" href={`/movie/${detail.collection.next_unwatched.id}`}>
                 {t('film.dirFehltNoch', { name: detail.collection.next_unwatched.name })}
               </a>
@@ -379,7 +417,15 @@
             <div><span class="label">{t('film.besetzung')}</span> {detail.movie.actors.slice(0, 8).join(', ')}</div>
           {/if}
           {#if detail.movie.studios.length}
-            <div><span class="label">{t('film.studio')}</span> {detail.movie.studios.join(', ')}</div>
+            <div>
+              <span class="label">{t('film.studio')}</span>
+              {(studiosOffen ? detail.movie.studios : detail.movie.studios.slice(0, STUDIOS_KURZ)).join(', ')}
+              {#if !studiosOffen && detail.movie.studios.length > STUDIOS_KURZ}
+                <button class="mehr-studios" onclick={() => (studiosOffen = true)}>
+                  {t('film.weitereStudios', { n: detail.movie.studios.length - STUDIOS_KURZ })}
+                </button>
+              {/if}
+            </div>
           {/if}
           {#if sprachen(detail.movie.audio_languages)}
             <div>
@@ -402,9 +448,18 @@
               <div class="mini-poster">
                 <img src="/api/image/{s.movie_id}?w=300" alt="" loading="lazy" />
                 {#if s.collection_boost}<span class="boost" title={t('film.ausDerselbenReihe')}>{t('film.reiheMarke')}</span>{/if}
+                <!-- Die rohe Kosinus-Aehnlichkeit lag bei fast allen Nachbarn um
+                     67-68 % und sagte nichts. Seit Paket 4 gibt es eine eigene
+                     Skala Film-zu-Film (Inhalt, Genres, Regie, Reihe); ohne sie
+                     (Rueckfall im Backend) die Passung zum Profil. -->
+                {#if typeof s.aehnlich === 'number'}
+                  <span class="mini-score aehnlich" title={t('film.aehnlichTitel')}>{t(`film.aehnlich${stufe(s.aehnlich)}`)}</span>
+                {:else if typeof s.match_score === 'number' && s.match_score >= 0}
+                  <span class="mini-score passung" title={t('karten.passung')}>{t('karten.prozent', { n: s.match_score })}</span>
+                {/if}
               </div>
               <div class="mini-name">{s.name}</div>
-              <div class="mini-sub">{s.year ?? ''} · {(s.score * 100).toFixed(0)}%</div>
+              <div class="mini-sub">{s.year ?? ''}</div>
             </a>
           {/each}
         </div>
@@ -433,13 +488,13 @@
 
 <style>
   .film { min-height: 100vh; color: #eee; }
-  .back {
+  .film :global(a.back) {
     position: absolute; top: 70px; left: 24px; z-index: 10;
     color: #eee; text-decoration: none; font-size: 14px;
     background: #000a; padding: 6px 12px; border-radius: 4px;
     backdrop-filter: blur(6px);
   }
-  .back:hover { background: #000d; }
+  .film :global(a.back):hover { background: #000d; }
   .loading, .err { padding: 60px 28px; color: #888; }
   .err { color: #f66; }
 
@@ -558,6 +613,15 @@
   .star:hover:not(:disabled) { transform: scale(1.15); }
   .star:disabled { cursor: default; opacity: 0.6; }
   .rating-value { font-size: 12px; color: var(--text-dim); }
+  .rating-weg {
+    min-height: 32px; padding: 0 var(--s-2);
+    background: none; border: 1px solid transparent; border-radius: var(--r-sm);
+    color: var(--text-muted); font-family: var(--font-ui); font-size: 12px;
+    text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
+  }
+  .rating-weg:hover:not(:disabled) { color: var(--danger); }
+  .rating-weg:disabled { opacity: 0.5; cursor: wait; }
+  @media (pointer: coarse) { .rating-weg { min-height: 44px; } }
 
   .coll-progress {
     margin: 0 0 26px; padding: 16px 18px;
@@ -589,8 +653,10 @@
     display: inline-block; margin-top: 12px; font-size: 13px;
     color: var(--accent); text-decoration: none;
   }
-  .coll-next:hover { text-decoration: underline; }
+  a.coll-next:hover { text-decoration: underline; }
   .coll-next.done { color: var(--text-dim); }
+  /* Kein Link, also auch nicht in Linkfarbe. */
+  .coll-next.hier { color: var(--text-muted); }
   /* Stand zweimal im Stylesheet, die zweite Regel hat die erste halb
      ueberschrieben (color: white gegen color: var(--bg) !important).
      Zusammengefasst; der Radius folgt jetzt der Token-Skala statt 2px. */
@@ -629,6 +695,14 @@
     max-width: var(--lese);
   }
   .credits .label { color: #777; min-width: 80px; display: inline-block; }
+  .mehr-studios {
+    background: none; border: 0; padding: 0 0 0 4px; cursor: pointer;
+    color: var(--accent); font: inherit;
+  }
+  .mehr-studios:hover { text-decoration: underline; }
+  /* Der Reihen-Chip springt zur Reihe weiter unten — dort sitzt sie unter
+     der Kopfleiste, nicht dahinter. */
+  #reihe { scroll-margin-top: calc(var(--topbar-h, 61px) + 16px); }
 
   /* Die Posterreihen duerfen die ganze Seitenbreite nehmen — hier zahlt sich
      ein grosser Schirm aus, anders als beim Fliesstext. */
@@ -681,6 +755,19 @@
     color: var(--accent); font-size: 9px; letter-spacing: 0.1em;
     text-transform: uppercase;
   }
+  /* Passung: dieselbe Pille wie ueberall (theme.css .passung), hier nur
+     der Platz. Aehnlichkeit Film-zu-Film ist keine Passung — sie steht in
+     Worten auf einem neutralen Schild, nicht in Prozent und nicht in Gold. */
+  .mini-score {
+    position: absolute; bottom: var(--s-1); right: var(--s-1); z-index: 1;
+  }
+  .mini-score.aehnlich {
+    max-width: calc(100% - 2 * var(--s-1)); box-sizing: border-box;
+    padding: 2px 8px; border-radius: var(--r-sm);
+    background: rgba(8, 8, 10, 0.82); color: var(--text); backdrop-filter: blur(6px);
+    font-family: var(--font-ui); font-size: 12px; font-weight: 500;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .mini-poster { position: relative; }
   .mini-poster img {
     position: absolute; inset: 0; width: 100%; height: 100%;
@@ -706,7 +793,7 @@
                                   rgba(10,10,12,0.1) 26%,
                                   rgba(10,10,12,0.82) 66%, var(--bg) 100%);
     }
-    .back { top: 60px; left: 12px; }
+    .film :global(a.back) { top: 60px; left: 12px; }
     .content {
       grid-template-columns: 1fr; gap: 16px;
       margin-top: -120px; padding: 0 16px 32px;

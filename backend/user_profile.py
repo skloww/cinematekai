@@ -73,7 +73,11 @@ def _weight(ws: WatchState, now: Optional[datetime] = None) -> float:
 def _series_weight(sp: "SeriesProgress") -> float:
     """Weight for a SeriesProgress row — mirrors `_weight` for movies but
     routes through the watch-state machine. Favorites add 1.5 regardless of
-    state (same as movies)."""
+    state (same as movies). Eine Bewertung wirkt wie bei Filmen: unter 4
+    ersetzt sie alles (Abneigung), ab 7 kommt der Bonus dazu."""
+    bewertung = getattr(sp, "user_rating", None)
+    if bewertung is not None and bewertung < 4:
+        return W_RATED_LOW
     w = 0.0
     if sp.state == "completed":
         w += W_SERIES_COMPLETED
@@ -83,6 +87,8 @@ def _series_weight(sp: "SeriesProgress") -> float:
         w += W_SERIES_ABANDONED
     if sp.is_favorite:
         w += W_FAVORITE
+    if bewertung is not None and bewertung >= 7:
+        w += W_RATED_HIGH_BONUS
     return w
 
 
@@ -127,8 +133,8 @@ def build_profile(user_id: int) -> dict:
     # Nur Titel, die das Konto (noch) sehen darf. Das Profil landet als Text
     # in den Prompts (Chat, Kurator, Begruendung) und nennt Lieblingstitel
     # beim Namen; ein Titel, dessen Freigabe entzogen wurde, wuerde sonst
-    # weiter als "dein Lieblingsfilm" auftauchen. Ohne gespeicherte Menge
-    # bleibt alles wie bisher.
+    # weiter als "dein Lieblingsfilm" auftauchen. Ohne gespeicherte Menge ist
+    # alles verborgen (sichtbarkeit.py), das Profil also leer.
     sicht = sichtbarkeit.laden(user_id)
     if sicht.aktiv:
         ws_rows = [ws for ws in ws_rows if sicht.film(ws.movie_id)]
@@ -139,8 +145,11 @@ def build_profile(user_id: int) -> dict:
     seen_ids = {ws.movie_id for ws in ws_rows if ws.played or ws.is_favorite}
     # Also exclude completed/favorite/actively-watched series from "ungesehen"
     # candidate pools — same intent as movies.
+    # Eine bewertete Serie kennt die Person (Bewerten-Seite: "Kennst du
+    # die?") - auch ohne gesehene Folge in Jellyfin.
     seen_ids |= {sp.series_id for sp in sp_rows
-                 if sp.state in ("completed", "watching") or sp.is_favorite}
+                 if sp.state in ("completed", "watching") or sp.is_favorite
+                 or getattr(sp, "user_rating", None) is not None}
 
     genres: Counter = Counter()
     directors: Counter = Counter()

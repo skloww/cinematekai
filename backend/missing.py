@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -25,9 +26,10 @@ from sqlmodel import select
 
 import llm_client
 import settings
+import sichtbarkeit
 import texte
 from database import get_session, Movie, RecommendationCache
-from tmdb_client import collaborative_scores, poster_url
+from tmdb_client import collaborative_scores, lokal, poster_url
 
 log = logging.getLogger("cinematekai.missing")
 
@@ -46,7 +48,7 @@ MIN_VOTES = 150         # sehr unbekannte Titel mit Zufallswertung aussortieren
 # Sprache der Anfrage selbst (curator.system_prompt haengt sie an).
 _T = {
     "de": {
-        "grund_fans": 'Fans von „{titel}" mögen ihn oft auch.',
+        "grund_fans": 'Fans von „{titel}“ mögen ihn oft auch.',
         "grund_tmdb": "Taucht in den TMDB-Empfehlungen zu deinen Filmen häufig auf.",
     },
     "en": {
@@ -80,17 +82,28 @@ def _library_tmdb_ids() -> set[str]:
         return {m.tmdb_id for m in s.exec(select(Movie)).all() if m.tmdb_id}
 
 
-def _pool(user_id: int) -> list[dict]:
+def _pool(user_id: int, sprache: str | None = None) -> list[dict]:
+    """Die besten TMDB-Treffer, Titel und Kurzinhalt in ``sprache``."""
     this_year = datetime.utcnow().year
     ext = collaborative_scores(user_id)["external"]
+    # "Fans von ..." nennt Titel aus der eigenen Historie. Einer, den das Konto
+    # nicht (mehr) sehen darf, faellt aus der Begruendung und dem Prompt -
+    # wie in recommendations._blend_candidates. Der Vorschlag selbst bleibt.
+    weg = sichtbarkeit.verborgene_namen(user_id)
     items = [
-        e for key, e in ext.items()
+        {**e, "because": [b for b in (e.get("because") or []) if b not in weg]} if weg else e
+        for key, e in ext.items()
         if key.startswith("movie:") and e["score"] > 0
         and (e.get("vote_count") or 0) >= MIN_VOTES
         and e.get("year") and e["year"] <= this_year
     ]
     items.sort(key=lambda e: e["score"], reverse=True)
-    return items[:POOL_SIZE]
+    return [lokal(e, sprache) for e in items[:POOL_SIZE]]
+
+
+def _uebersetzt(pool: list[dict], sprache: str) -> bool:
+    """Standen die TMDB-Texte schon in ``sprache`` bereit?"""
+    return any(sprache in (e.get("texte") or {}) for e in pool)
 
 
 def _decorate(e: dict, reason: str | None, sprache: str | None = None) -> dict:
@@ -198,8 +211,9 @@ def compute(user_id: int, sprache: str | None = None) -> dict:
     ``sprache``: Sprache der Begruendungen. Der naechtliche Lauf hat keine
     Anfrage, dort muss der Aufrufer die Sprache des Nutzers angeben
     (texte.fuer_nutzer); ohne Angabe gilt texte.aktuell()."""
+    beginn = sichtbarkeit.berechnungsbeginn()      # der Kurator dauert Minuten
     sprache = texte.normalisieren(sprache) or texte.aktuell()
-    pool = _pool(user_id)
+    pool = _pool(user_id, sprache)
     items, curated, error = None, False, None
     if pool and llm_client.grosser_kontext():
         try:
@@ -212,14 +226,24 @@ def compute(user_id: int, sprache: str | None = None) -> dict:
         items = [_decorate(e, None, sprache) for e in pool[:RESULT_SIZE]]
     payload = {"generated_at": datetime.utcnow().isoformat(), "curated": curated,
                "model": (llm_client.fast_model() or llm_client.active_model()) if curated else None,
-               "pool": len(pool), "items": items}
+               "pool": len(pool), "items": items,
+               # TMDB-Texte in dieser Sprache (sonst uebersetzt missing_for beim Ausliefern)
+               "texte_sprache": sprache if _uebersetzt(pool, sprache) else None,
+               # Gebaut mit gefiltertem Verlauf; bei jedem Entzug verworfen
+               # (siehe missing_for, Pruefung der Begruendungen).
+               "sicht_geprueft": True}
     if error:
         payload["error"] = error
+    # Seit Beginn Titel entzogen oder Konto entfernt: nicht speichern, der
+    # Stand kennt die alte Sichtbarkeit (sichtbarkeit.festschreiben).
     with get_session() as s:
         s.merge(RecommendationCache(key=_cache_key(user_id, sprache),
                                     payload_json=json.dumps(payload, ensure_ascii=False),
                                     created_at=datetime.utcnow()))
-        s.commit()
+        geschrieben = sichtbarkeit.festschreiben(s, _cache_key(user_id, sprache), beginn)
+    # Neue Liste: die anderen Sprachen uebernehmen sie beim naechsten Aufruf.
+    if geschrieben is not False:
+        _andere_verwerfen(user_id, sprache)
     return payload
 
 
@@ -238,9 +262,106 @@ def is_stale(user_id: int, max_age: timedelta = timedelta(days=6),
         payload = json.loads(row.payload_json)
     except Exception:
         return True
+    # Profil seit dem Stand geaendert (Stern, Favorit, gesehen): die Liste
+    # bleibt bis zur Nacht stehen und wird dann neu kuratiert (siehe
+    # recommendations.invalidate_user_cache).
+    if payload.get("profil_geaendert"):
+        return True
     # Ohne kuratierfaehiges Modell ist ein mechanischer Stand kein Grund zum
     # Neurechnen — es kaeme nur dasselbe heraus.
     return llm_client.grosser_kontext() and not payload.get("curated")
+
+
+def _andere_verwerfen(user_id: int, sprache: str) -> None:
+    """Nach einer neuen Liste in ``sprache``: die Listen der anderen Sprachen
+    verwerfen, damit sie die neue uebernehmen (eine Auswahl fuer beide
+    Sprachen, siehe uebersetzen.py)."""
+    import uebersetzen
+    with get_session() as s:
+        for andere in uebersetzen.andere_sprachen(sprache):
+            row = s.get(RecommendationCache, _cache_key(user_id, andere))
+            if row:
+                s.delete(row)
+        s.commit()
+
+
+def _uebernehmen(user_id: int, sprache: str) -> dict | None:
+    """Gibt es die Liste schon in einer anderen Sprache, gilt sie auch hier
+    (Nachtest 03.12.2026: auf Englisch kamen andere Titel mit Standardtexten).
+    Die Begruendungen des Modells stehen bis zur Uebersetzung (im Hintergrund)
+    als neutrale Saetze in ``sprache`` da, nie in der falschen Sprache. Die
+    Zeile bekommt das Alter der Quelle: beide laufen gemeinsam ab."""
+    import copy
+    import uebersetzen
+    beginn = datetime.utcnow()      # vor dem Lesen (siehe sichtbarkeit.festschreiben)
+    for quelle in uebersetzen.andere_sprachen(sprache):
+        with get_session() as s:
+            row = s.get(RecommendationCache, _cache_key(user_id, quelle))
+        if not row or datetime.utcnow() - row.created_at >= timedelta(days=CACHE_DAYS):
+            continue
+        try:
+            q = json.loads(row.payload_json)
+        except Exception:
+            continue
+        neu = copy.deepcopy(q)
+        for it in neu.get("items") or []:
+            because = it.get("because") or []
+            it["reason"] = (texte.waehle(_T, "grund_fans", sprache, titel=because[0]) if because
+                            else texte.waehle(_T, "grund_tmdb", sprache))
+        neu["uebernommen_aus"] = quelle
+        neu["quelle_erzeugt"] = q.get("generated_at")
+        with get_session() as s:
+            s.merge(RecommendationCache(key=_cache_key(user_id, sprache),
+                                        payload_json=json.dumps(neu, ensure_ascii=False),
+                                        created_at=row.created_at))
+            if not sichtbarkeit.festschreiben(s, _cache_key(user_id, sprache), beginn):
+                return None
+        if q.get("curated"):
+            uebersetzen.im_hintergrund(
+                f"missing:{user_id}:{sprache}",
+                lambda: _uebersetzen(user_id, quelle, sprache))
+        return neu
+    return None
+
+
+def _uebersetzen(user_id: int, quelle: str, ziel: str) -> None:
+    """Hintergrund: Begruendungen des Modells aus der Liste in ``quelle`` in
+    die uebernommene Liste ``ziel`` - nur, wenn die noch darauf beruht."""
+    import uebersetzen
+    beginn = datetime.utcnow()
+    with get_session() as s:
+        row = s.get(RecommendationCache, _cache_key(user_id, quelle))
+    if not row:
+        return
+    try:
+        q = json.loads(row.payload_json)
+    except Exception:
+        return
+    saetze = {str(it["tmdb_id"]): it["reason"] for it in q.get("items") or []
+              if it.get("tmdb_id") and it.get("reason")}
+    ids = list(saetze)[:uebersetzen.MAX_TEXTE]
+    neu = uebersetzen.uebersetzen([saetze[i] for i in ids], ziel)
+    if not neu:
+        return
+    tr = dict(zip(ids, neu))
+    with get_session() as s:
+        z_row = s.get(RecommendationCache, _cache_key(user_id, ziel))
+        if not z_row:
+            return
+        try:
+            z = json.loads(z_row.payload_json)
+        except Exception:
+            return
+        if z.get("uebernommen_aus") != quelle or z.get("quelle_erzeugt") != q.get("generated_at"):
+            return
+        for it in z.get("items") or []:
+            satz = tr.get(str(it.get("tmdb_id")))
+            if satz:
+                it["reason"] = satz
+        z["ki_uebersetzt"] = True
+        z_row.payload_json = json.dumps(z, ensure_ascii=False)
+        s.add(z_row)
+        sichtbarkeit.festschreiben(s, _cache_key(user_id, ziel), beginn)
 
 
 def missing_for(user_id: int, sprache: str | None = None) -> dict:
@@ -258,14 +379,59 @@ def missing_for(user_id: int, sprache: str | None = None) -> dict:
         except Exception:
             payload = None
     if payload is None:
-        pool = _pool(user_id)
+        # Liste in der anderen Sprache vorhanden: dieselben Titel (siehe
+        # _uebernehmen). Titel und Kurzinhalt tauscht der Zweig unten aus.
+        payload = _uebernehmen(user_id, sprache)
+    if payload is None:
+        pool = _pool(user_id, sprache)
         payload = {"generated_at": datetime.utcnow().isoformat(), "curated": False,
-                   "model": None, "pool": len(pool),
+                   "model": None, "pool": len(pool), "sicht_geprueft": True,
+                   "texte_sprache": sprache if _uebersetzt(pool, sprache) else None,
                    "items": [_decorate(e, None, sprache) for e in pool[:RESULT_SIZE]]}
+    elif payload.get("texte_sprache") != sprache:
+        # Gebaut, bevor die TMDB-Texte in dieser Sprache da waren (Listen von
+        # vor der Uebersetzung): Titel und Kurzinhalt jetzt nachtragen, bis der
+        # naechste Lauf neu rechnet. Die Begruendung bleibt, wie sie ist.
+        ext = collaborative_scores(user_id)["external"]
+        for it in payload.get("items", []):
+            e = ext.get(f"movie:{it.get('tmdb_id')}")
+            if e and e.get("texte"):
+                l = lokal(e, sprache)
+                it["title"], it["overview"] = l["title"], l.get("overview")
     have = _library_tmdb_ids()
     payload["items"] = [it for it in payload.get("items", []) if it["tmdb_id"] not in have]
+    # Der Zwischenspeicher haelt eine Woche. Wird dem Konto ein Titel
+    # entzogen, verwirft sichtbarkeit.speichern ihn; das hier ist die zweite
+    # Linie: ein verborgener Titel faellt aus "Fans von ...". Listen von vor
+    # 1.2.0 (ohne "sicht_geprueft") konnten den Entzug nicht mitbekommen -
+    # dort wird auch eine Begruendung, die einen verborgenen Titel nennt (das
+    # Modell bezieht sich gern auf Filme aus dem Verlauf, nicht nur auf die in
+    # "because"), durch die neutrale ersetzt. Ganze Woerter, und nur dort:
+    # ein Titel wie "Es" oder "Wir" traefe sonst fast jede Begruendung.
+    weg = sichtbarkeit.verborgene_namen(user_id)
+    if weg:
+        muster = [] if payload.get("sicht_geprueft") else [
+            re.compile(r"(?<!\w)" + re.escape(n) + r"(?!\w)", re.IGNORECASE)
+            for n in weg if len(n.strip()) >= 2]
+        for it in payload["items"]:
+            because = it.get("because") or []
+            rest = [b for b in because if b not in weg]
+            text = it.get("reason") or ""
+            if len(rest) != len(because) or any(m.search(text) for m in muster):
+                it["because"] = rest
+                it["reason"] = (texte.waehle(_T, "grund_fans", sprache, titel=rest[0]) if rest
+                                else texte.waehle(_T, "grund_tmdb", sprache))
     # Link beim Ausliefern neu bauen: der Zwischenspeicher haelt eine Woche,
     # eine geaenderte (oder geloeschte) Seerr-Adresse soll sofort gelten.
+    # Schon in Seerr angefragt (von irgendwem, ohne Namen - so zeigt es Seerr
+    # selbst): die Oberflaeche schreibt "Angefragt" an die Karte (seerr.py).
+    try:
+        import seerr
+        offen = seerr.offen_angefragt("movie")
+    except Exception as e:
+        log.warning("Seerr-Anfragen nicht verfuegbar: %s", e)
+        offen = set()
     for it in payload["items"]:
         it["seerr_url"] = _seerr_link(it.get("tmdb_id"))
+        it["angefragt"] = str(it.get("tmdb_id")) in offen
     return payload

@@ -22,6 +22,7 @@ docker-compose.override.yml
 
 # Build-Artefakte
 __pycache__/
+tests/_logs/
 *.py[cod]
 node_modules/
 .svelte-kit/

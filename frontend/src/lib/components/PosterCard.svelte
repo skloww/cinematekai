@@ -12,10 +12,10 @@
     href,
     year = null,
     facts = null,        // vorformatiert, z. B. "2014 · 122 min · ★ 6.8"
-    badge = null,        // oben links, z. B. "S2 E2"
-    badgeStrong = false, // Vollgold statt transparent
+    badge = null,        // Schild oben links, z. B. "Staffel 1 ist da"
+    badgeStrong = false, // halbfett statt normal (Gold gibt es dafuer nicht mehr)
     progress = null,     // 0-100, zeigt den Balken unten
-    hint = null,         // eine Zeile in Serif, z. B. die KI-Begruendung
+    hint = null,         // zwei Zeilen im Overlay, z. B. die Begruendung
     imgSrc = null,       // ueberschreibt den Bild-Pfad (fuer TMDB-Vorschlaege)
     width = 400,
     /* Marker fuer die Bibliotheksansicht. Bewusst einzelne Eigenschaften
@@ -24,22 +24,33 @@
     score = null,        // Passung zum Profil, 0-100
     seen = false,
     favorite = false,
+    /* Titel, die (noch) nicht in der Bibliothek stehen ("Fehlt in deiner
+       Sammlung"): etwas zurueckgenommenes Bild und eine Zeile unter dem
+       Poster, die sagt, was ein Klick tut. Ohne die sahen die TMDB-Poster
+       aus wie die eigene Bibliothek. */
+    fremd = false,
+    fuss = null,         // z. B. "Anfragen ↗"
+    fussLeise = false,   // gestrichelt, z. B. "Schon angefragt"
   } = $props();
 
   let failed = $state(false);
   const src = $derived(imgSrc ?? `/api/image/${id}?w=${width}`);
 </script>
 
-<a class="card" {href} title={name}>
+<a class="card" class:fremd {href} title={name}>
   <div class="shot" class:empty={failed}>
     {#if failed}
       <span class="fallback">{name}</span>
     {:else}
-      <img src={src} alt="" loading="lazy" onerror={() => (failed = true)} />
+      <!-- Solange das Bild laedt, steht der Titel da statt einer leeren
+           grauen Kachel (im Test dauerten Poster bis zu 5 s). Das Bild legt
+           sich darueber, sobald es da ist. -->
+      <span class="vorab" aria-hidden="true">{name}</span>
+      <img src={src} alt="" loading="lazy" decoding="async" onerror={() => (failed = true)} />
     {/if}
 
     {#if badge}
-      <span class="badge" class:strong={badgeStrong}>{badge}</span>
+      <span class="schild" class:stark={badgeStrong}>{badge}</span>
     {/if}
 
     <div class="meta">
@@ -56,13 +67,14 @@
     {/if}
 
     {#if score != null && score >= 0}
-      <span class="score" title={t('karten.passung')}>{score}</span>
+      <span class="passung score" title={t('karten.passung')}>{t('karten.prozent', { n: score })}</span>
     {/if}
 
     {#if progress != null}
       <div class="bar"><i style="width: {Math.max(2, Math.min(100, progress))}%"></i></div>
     {/if}
   </div>
+  {#if fuss}<span class="fuss" class:leise={fussLeise}>{fuss}</span>{/if}
 </a>
 
 <style>
@@ -81,7 +93,14 @@
     transition: box-shadow var(--dur-base) var(--ease);
   }
   .card:hover .shot, .card:focus-visible .shot { box-shadow: var(--elev-3); }
-  .shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .shot img { position: relative; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .vorab {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    padding: var(--s-4); text-align: center; overflow: hidden;
+    font-family: var(--font-display); font-size: 17px; line-height: 1.3;
+    color: var(--text-dim);
+  }
 
   /* Fehlt das Bild, stand hier bisher eine graue Box. Der Titel in Cormorant
      auf dunklem Verlauf ist kein Notbehelf, sondern eine eigene Gestalt. */
@@ -110,28 +129,16 @@
     overflow: hidden;
   }
   .meta .f { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
-  /* Alles, was die KI sagt, spricht Serif. Fakten sprechen DM Sans. */
+  /* Serif gehoert seit 12/2026 nur noch den grossen Titeln und der
+     Begruendung des Films des Tages; auf Karten spricht alles DM Sans. */
   .meta .hint {
-    font-family: var(--font-display); font-style: italic; font-size: 13px;
-    line-height: 1.35; color: var(--gold-bright); margin-top: 5px;
+    font-size: 12px; line-height: 1.4; color: var(--text-muted); margin-top: 5px;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
     overflow: hidden;
   }
 
-  /* 12px ist die Untergrenze, die fuer alle Beschriftungen gilt — hier stand
-     10px. Der zurueckgenommene Sperrsatz und das knappere Polster halten das
-     Etikett trotz der groesseren Schrift in der Kachel; die Deckelung faengt
-     lange Texte auf schmalen Karten ab, damit nichts hinausragt. */
-  .badge {
-    position: absolute; top: var(--s-2); left: var(--s-2);
-    font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase;
-    padding: 3px 7px; border-radius: var(--r-sm);
-    background: rgba(8, 8, 10, 0.8); color: var(--accent);
-    backdrop-filter: blur(6px);
-    max-width: calc(100% - 2 * var(--s-2)); box-sizing: border-box;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .badge.strong { background: var(--accent); color: var(--bg); font-weight: 600; }
+  /* Das Schild selbst steht in theme.css (.schild), fuer alle Karten gleich. */
+  .schild.stark { font-weight: 600; }
 
   /* Oben rechts, damit sie sich nicht mit dem Kennzeichen oben links
      ueberlagern. Keine farbigen Emoji, sondern Schriftzeichen — die passen
@@ -147,17 +154,8 @@
   .marker .gesehen { color: var(--success); }
   .marker .favorit { color: var(--accent); }
 
-  /* Der Passungswert ist ein Messwert, kein Satz der KI — also DM Sans.
-     Stand versehentlich in Cormorant und widersprach damit der Regel, die
-     die Serifenschrift der Stimme des Modells vorbehaelt. */
-  .score {
-    position: absolute; bottom: var(--s-2); right: var(--s-2);
-    font-family: var(--font-ui); font-weight: 600; font-size: 12px;
-    letter-spacing: 0.02em;
-    padding: 2px 9px; border-radius: var(--r-full);
-    background: var(--accent); color: var(--bg);
-    box-shadow: var(--elev-1);
-  }
+  /* Die Pille selbst steht in theme.css (.passung); hier nur der Platz. */
+  .score { position: absolute; bottom: var(--s-2); right: var(--s-2); }
   /* Beim Ueberfahren uebernimmt die Textebene — der Wert wuerde sonst
      mitten im Titel stehen. */
   .card:hover .score { opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
@@ -166,7 +164,20 @@
     position: absolute; left: 0; right: 0; bottom: 0;
     height: 3px; background: rgba(255, 255, 255, 0.18);
   }
-  .bar i { display: block; height: 100%; background: var(--accent); }
+  /* Fortschritt ist kein Gold-Thema: hell statt gold. */
+  .bar i { display: block; height: 100%; background: var(--text); opacity: 0.85; }
+
+  .card.fremd .shot img { filter: saturate(0.75) brightness(0.82); }
+  .card.fremd:hover .shot img { filter: none; }
+  .fuss {
+    display: flex; align-items: center; justify-content: center;
+    min-height: 32px; margin-top: var(--s-2); padding: 0 var(--s-2);
+    border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+    color: var(--text); font-size: 12.5px; font-weight: 500; text-align: center;
+    transition: border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  }
+  .card:hover .fuss:not(.leise) { border-color: var(--accent); color: var(--accent); }
+  .fuss.leise { border-style: dashed; color: var(--text-dim); }
 
   /* Ohne Hover kein Overlay — auf dem Handy waere der Titel sonst nie zu sehen. */
   @media (hover: none) {

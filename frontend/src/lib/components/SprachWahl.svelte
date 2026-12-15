@@ -6,6 +6,34 @@
   import { user } from '$lib/auth.svelte.js';
 
   let { kompakt = false } = $props();
+
+  /* Die festen Texte wechseln sofort, die vom Backend erzeugten (Begruendungen,
+     Hinweise) aber erst mit der naechsten Anfrage — bis zum Neuladen stand die
+     Seite halb in der alten Sprache. Angemeldet wird deshalb neu geladen,
+     sobald das Backend die Wahl gespeichert hat. Erst danach: sonst holte
+     fetchMe() beim Laden die alte Sprache zurueck.
+     Den Speicheraufruf macht der Umschalter selbst, weil sprachWaehlen() nicht
+     meldet, ob er geklappt hat. Nicht auf /setup: ein Neuladen wirft den
+     Assistenten aus seinem Schritt. Abgemeldet (Anmeldeseite) gibt es noch
+     keine erzeugten Texte. */
+  async function waehlen(code) {
+    // Ein Klick auf die schon aktive Sprache speichert sie nur (wie bisher).
+    const neuLaden = code !== sprache.code && user.loggedIn
+      && !location.pathname.startsWith('/setup');
+    if (!neuLaden) {
+      sprachWaehlen(code, { beimNutzer: user.loggedIn });
+      return;
+    }
+    sprachWaehlen(code);
+    try {
+      const r = await fetch('/api/auth/sprache', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sprache: code }),
+      });
+      if (r.ok) location.reload();
+    } catch { /* offline: die Wahl gilt trotzdem in diesem Browser */ }
+  }
 </script>
 
 <div class="sprachwahl" class:kompakt role="group" aria-label={t('allgemein.sprache')}>
@@ -16,7 +44,7 @@
       aria-pressed={sprache.code === s.code}
       title={s.name}
       lang={s.code}
-      onclick={() => sprachWaehlen(s.code, { beimNutzer: user.loggedIn })}
+      onclick={() => waehlen(s.code)}
     >{s.kurz}</button>
   {/each}
 </div>

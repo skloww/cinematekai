@@ -6,6 +6,7 @@
      Backdrop und Logo liefert der Bild-Proxy bereits (backend/main.py:1412
      erlaubt Primary|Backdrop|Thumb|Logo) — die App hat beides nur nie
      abgerufen. Faellt das Logo aus, traegt der Titel in Cormorant. */
+  import { tick, untrack } from 'svelte';
   import { t } from '$lib/i18n.svelte.js';
 
   let {
@@ -13,8 +14,9 @@
     name,
     year = null,
     facts = null,
+    score = null,       // Passung 0-100 (Pille hinter den Fakten), null = keine
     reason = null,      // die Begruendung der KI — Serif
-    overview = null,    // Handlung — Sans, zurueckgenommen
+    overview = null,    // Handlung — aufklappbar, siehe unten
     playHref = null,
     detailHref = null,
     label = null,       // ohne Angabe: "Film des Tages" in der aktuellen Sprache
@@ -48,13 +50,24 @@
     !matchMedia('(prefers-reduced-motion: reduce)').matches &&
     !matchMedia('(hover: none)').matches;
 
+  /* Auch busy setzt zurueck: nach "Neuer Vorschlag" oder dem Ausblenden lief
+     der alte Trailer bis zum Eintreffen des neuen Films weiter — mitsamt Ton.
+     Jetzt verstummt er beim Klick, und erst wenn der Hero wieder frei ist,
+     beginnt die Wartezeit fuer den naechsten. Das Video wird vor dem
+     Ausblenden selbst angehalten, statt sich auf das Entfernen aus dem DOM zu
+     verlassen; untrack, weil das Binden des neuen Videos diesen Effekt sonst
+     erneut ausloesen und den Trailer gleich wieder verstecken wuerde. */
   $effect(() => {
     const quelle = trailerSrc;
+    const wartet = busy;
+    untrack(() => {
+      if (video) { video.muted = true; video.pause(); }
+    });
     zeigeTrailer = false;
     laeuft = false;
     ton = false;
     clearTimeout(uhr);
-    if (!quelle || !magBewegung()) return;
+    if (!quelle || wartet || !magBewegung()) return;
     uhr = setTimeout(() => (zeigeTrailer = true), START_NACH_MS);
     return () => clearTimeout(uhr);
   });
@@ -107,6 +120,25 @@
   function laeuftJetzt() { laeuft = true; }
   function ging_nicht() { zeigeTrailer = false; laeuft = false; }
 
+  /* Viele Trailer beginnen mit eingeblendeten Titeln, Studio-Logos oder
+     "Offizieller Trailer"-Tafeln und enden mit Abspann und Starttermin
+     (Testbericht). Im Hero laeuft deshalb nur der Mittelteil in Schleife:
+     ab VORLAUF_S, zurueck kurz vor dem Ende. Kurze Clips bleiben ganz. */
+  const VORLAUF_S = 6;
+  const ABSPANN_S = 8;
+  const KUERZEN_AB_S = 40;
+  const kuerzen = (v) => v && Number.isFinite(v.duration) && v.duration >= KUERZEN_AB_S;
+  function vorbereiten() { if (kuerzen(video)) video.currentTime = VORLAUF_S; }
+  function zeitPruefen() {
+    if (kuerzen(video) && video.currentTime >= video.duration - ABSPANN_S) video.currentTime = VORLAUF_S;
+  }
+  function amEnde() {
+    if (!video) return;
+    video.currentTime = kuerzen(video) ? VORLAUF_S : 0;
+    const p = video.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  }
+
   function tonUmschalten() {
     ton = !ton;
     if (video) video.muted = !ton;
@@ -118,41 +150,43 @@
   let logoFehlteBei = $state(null);
   const logoOk = $derived(useLogo && logoFehlteBei !== id);
 
-  /* Die Handlung steht auf zwei Zeilen gekuerzt; der Rest war gar nicht mehr
-     zu erreichen. Der Schalter erscheint nur, wenn wirklich etwas
-     abgeschnitten ist — sonst stuende unter jedem Zweizeiler ein sinnloses
-     "mehr". */
-  let handlungEl = $state(null);
+  /* Die Handlung ist seit 12/2026 zugeklappt: unter der Begruendung stand
+     sie als zweiter Absatz und nahm ihr die Wirkung. Ganz weg sollte sie
+     nicht — wer in der Familie entscheidet, will meist wissen, worum es
+     geht, ohne erst die Seite zu wechseln. Ein neuer Film faengt wieder
+     zugeklappt an. */
   let handlungOffen = $state(false);
-  let handlungGekuerzt = $state(false);
-
-  /* Ein neuer Vorschlag faengt wieder gekuerzt an. */
+  /* Der Textblock steht unten im Bild. Waechst er, rutscht alles darueber
+     nach oben - war die Seite etwas gescrollt, verschwand im Test der Titel
+     unter der Kopfleiste, und der Knopf sprang unter dem Finger weg. Jetzt
+     bleibt der Knopf, wo er war, und die Handlung klappt nach unten auf. */
+  async function handlungUmschalten(e) {
+    const knopf = e.currentTarget;
+    const vorher = knopf.getBoundingClientRect().top;
+    handlungOffen = !handlungOffen;
+    await tick();
+    const versatz = knopf.getBoundingClientRect().top - vorher;
+    if (Math.abs(versatz) > 1) window.scrollBy({ top: versatz, behavior: 'instant' });
+  }
   $effect(() => {
     void overview;
     handlungOffen = false;
-  });
-
-  $effect(() => {
-    void overview;                       // bei neuem Film neu messen
-    const el = handlungEl;
-    if (!el || handlungOffen) return;    // aufgeklappt gibt es nichts zu messen
-    const messen = () => { handlungGekuerzt = el.scrollHeight > el.clientHeight + 1; };
-    messen();
-    /* Die Textbreite haengt an der Fensterbreite (clamp weiter unten), also
-       kann aus zwei Zeilen beim Ziehen des Fensters eine werden. */
-    const beobachter = new ResizeObserver(messen);
-    beobachter.observe(el);
-    return () => beobachter.disconnect();
   });
 </script>
 
 <section class="hero" bind:this={abschnitt}>
   <div class="media">
-    <img class="backdrop" class:zurueck={zeigeTrailer && laeuft}
-         src="/api/image/{id}?type=Backdrop&w=1920" alt="" />
+    <!-- {#key}: ein neues Element je Film. Bei blossem Tausch von src zeigt
+         der Browser das alte Bild, bis das neue geladen ist — dann stand der
+         neue Titel kurz auf dem Backdrop des alten Films. -->
+    {#key id}
+      <img class="backdrop" class:zurueck={zeigeTrailer && laeuft}
+           src="/api/image/{id}?type=Backdrop&w=1920" alt="" />
+    {/key}
     {#if zeigeTrailer && trailerSrc}
       <video bind:this={video} class="trailer" src={trailerSrc}
-             autoplay muted loop playsinline preload="none"
+             autoplay muted playsinline preload="none"
+             onloadedmetadata={vorbereiten} ontimeupdate={zeitPruefen} onended={amEnde}
              onplaying={laeuftJetzt} onerror={ging_nicht}></video>
     {/if}
   </div>
@@ -160,22 +194,35 @@
   <div class="body">
     <p class="eyebrow">{label ?? t('karten.filmDesTages')}</p>
 
-    {#if logoOk}
-      <img class="logo" src="/api/image/{id}?type=Logo" alt={name}
-           onerror={() => (logoFehlteBei = id)} />
-    {:else}
-      <h2 class="title">{name}{#if year}<span class="year"> ({year})</span>{/if}</h2>
-    {/if}
+    <!-- Aus demselben Grund wie beim Backdrop: das Logo gehoert zum Film. -->
+    {#key id}
+      {#if logoOk}
+        <img class="logo" src="/api/image/{id}?type=Logo" alt={name}
+             onerror={() => (logoFehlteBei = id)} />
+      {:else}
+        <!-- Das Leerzeichen als Ausdruck: am Anfang des Elements schnitt Svelte
+             es ab ("Nebels(2011)"). -->
+        <h2 class="title">{name}{#if year}<span class="year">{` (${year})`}</span>{/if}</h2>
+      {/if}
+    {/key}
 
-    {#if facts}<p class="facts">{facts}</p>{/if}
+    {#if facts || (score != null && score >= 0)}
+      <p class="facts">
+        {#if facts}<span>{facts}</span>{/if}
+        {#if score != null && score >= 0}
+          <span class="passung" title={t('karten.passung')}>{t('karten.passungProzent', { n: score })}</span>
+        {/if}
+      </p>
+    {/if}
     {#if reason}<p class="reason">{reason}</p>{/if}
     {#if overview}
       <div class="handlung">
-        <p class="overview" class:offen={handlungOffen} bind:this={handlungEl}>{overview}</p>
-        {#if handlungGekuerzt}
-          <button class="mehr" onclick={() => (handlungOffen = !handlungOffen)}
-                  aria-expanded={handlungOffen}>{handlungOffen ? t('karten.weniger') : t('karten.mehr')}</button>
-        {/if}
+        <button class="mehr" onclick={handlungUmschalten}
+                aria-expanded={handlungOffen} aria-controls="hero-handlung">
+          {handlungOffen ? t('karten.handlungZu') : t('karten.handlungAuf')}
+          <span class="pfeil" class:offen={handlungOffen} aria-hidden="true">▾</span>
+        </button>
+        {#if handlungOffen}<p class="overview" id="hero-handlung">{overview}</p>{/if}
       </div>
     {/if}
 
@@ -186,35 +233,46 @@
       {#if detailHref}
         <a class="btn ghost" href={detailHref}>{t('karten.details')}</a>
       {/if}
+      <!-- Mit Text statt nur Zeichen: ⟳ und ✕ allein musste man erraten. -->
       {#if onRefresh}
-        <button class="btn ghost icon" onclick={onRefresh} disabled={busy}
-                title={t('karten.neuerVorschlag')} aria-label={t('karten.neuerVorschlag')}>⟳</button>
+        <button class="btn leise" onclick={onRefresh} disabled={busy}>
+          <span aria-hidden="true">⟳</span> {t('karten.andererVorschlag')}
+        </button>
       {/if}
       {#if onDismiss}
-        <button class="btn ghost icon" onclick={onDismiss} disabled={busy}
-                title={t('karten.ausblenden60')} aria-label={t('karten.ausblenden60')}>✕</button>
+        <button class="btn leise" onclick={onDismiss} disabled={busy}
+                title={t('karten.ausblenden60')}>
+          <span aria-hidden="true">✕</span> {t('karten.nichtInteressiert')}
+        </button>
       {/if}
-      {#if zeigeTrailer && laeuft}
-        <button class="btn ghost icon ton" onclick={tonUmschalten}
+    </div>
+  </div>
+
+  <!-- Der Ton gehoert zum Trailer, nicht zu den Handlungen fuer den Film:
+       er sitzt unten rechts auf dem Bild. -->
+  {#if zeigeTrailer && laeuft}
+        <button class="btn ghost ton" onclick={tonUmschalten}
                 title={ton ? t('karten.tonAus') : t('karten.tonAn')}
                 aria-label={ton ? t('karten.tonAus') : t('karten.tonAn')}>
           <!-- SVG statt Emoji: das Lautsprecher-Emoji rendert bunt und je
                nach System anders; der Strich erbt die Knopffarbe. -->
           {#if ton}<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/></svg>{:else}<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></svg>{/if}
+          <span>{ton ? t('karten.tonAus') : t('karten.tonAn')}</span>
         </button>
-      {/if}
-    </div>
-  </div>
+  {/if}
 </section>
 
 <style>
   /* Die Deckelung ist fuer grosse Schirme: auf einem 4K-Monitor ergab 88vh
      einen 1898px hohen Hero — man scrollte an zwei Bildschirmhoehen vorbei,
-     bevor die erste Reihe kam. */
+     bevor die erste Reihe kam.
+     Mindest- statt fester Hoehe und oben Platz fuer die Kopfleiste: mit
+     aufgeklappter Handlung wuchs der Text sonst nach oben unter die Leiste.
+     Jetzt waechst der Hero nach unten. */
   .hero {
-    position: relative; height: 88vh; min-height: 620px; max-height: 1040px;
+    position: relative; min-height: clamp(620px, 88vh, 1040px);
     display: flex; align-items: flex-end;
-    padding: 0 var(--s-7) var(--s-9);
+    padding: calc(var(--topbar-h, 61px) + var(--s-5)) var(--s-7) var(--s-9);
   }
 
   .media { position: absolute; inset: 0; overflow: hidden; }
@@ -240,7 +298,12 @@
   }
   @keyframes einblenden { from { opacity: 0; } to { opacity: 1; } }
 
-  .btn.ton { font-size: 15px; }
+  /* Unten rechts auf dem Bild, auf Hoehe der Knopfzeile. */
+  .btn.ton {
+    position: absolute; right: var(--s-7); bottom: var(--s-9); z-index: 2;
+    height: 40px; padding: 0 var(--s-4); font-size: 13px; gap: 8px;
+    border-radius: var(--r-full); background: rgba(8, 8, 10, 0.55);
+  }
 
   /* Zwei Verlaeufe: einer traegt den Text unten, einer haelt die linke Seite
      frei. Auf dem Handy uebernimmt weiter unten ein rein vertikaler. */
@@ -279,7 +342,10 @@
   }
   .year { color: var(--text-dim); font-weight: 400; }
 
-  .facts { font-size: clamp(14px, 0.95vw, 20px); color: var(--text-muted); margin: 0 0 var(--s-5); }
+  .facts {
+    display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2) var(--s-3);
+    font-size: clamp(14px, 0.95vw, 20px); color: var(--text-muted); margin: 0 0 var(--s-5);
+  }
 
   /* Die Stimme der KI. Serif und kursiv, damit ohne zweite Akzentfarbe
      erkennbar ist, was gemessen und was gefolgert wurde. */
@@ -290,29 +356,33 @@
     border-left: 2px solid var(--gold-ring);
   }
 
-  .handlung { margin: 0 0 var(--s-6); }
+  .handlung { margin: 0 0 var(--s-6); padding-left: calc(var(--s-4) + 2px); }
+  /* Der Hero steht am unteren Rand — ohne Deckelung wuechse die
+     aufgeklappte Handlung oben aus dem Bild heraus. Lieber eine eigene
+     Bildlaufleiste als Text unter der Kopfleiste. */
   .overview {
     font-size: clamp(15px, 1vw, 21px); line-height: 1.65; color: var(--text-muted);
-    margin: 0;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  /* Der Hero hat eine feste Hoehe und steht am unteren Rand — ohne Deckelung
-     waechst die aufgeklappte Handlung oben aus dem Bild heraus. Lieber eine
-     eigene Bildlaufleiste als Text unter der Kopfleiste. */
-  .overview.offen {
-    display: block; overflow-y: auto;
-    max-height: min(34vh, 320px);
+    margin: var(--s-2) 0 0; max-width: var(--lese);
+    max-height: min(34vh, 320px); overflow-y: auto;
   }
 
   .mehr {
-    margin-top: var(--s-2); padding: 0; background: none; border: 0;
-    color: var(--accent); font-family: var(--font-ui); font-size: 14px;
-    cursor: pointer; text-decoration: underline; text-underline-offset: 3px;
+    display: inline-flex; align-items: center; gap: 6px;
+    min-height: 24px; padding: 0; background: none; border: 0;
+    color: var(--text-dim); font-family: var(--font-ui); font-size: 13px;
+    cursor: pointer;
   }
-  .mehr:hover { color: var(--gold-bright); }
+  .mehr:hover { color: var(--text); }
+  .pfeil { font-size: 11px; transition: transform var(--dur-fast) var(--ease); }
+  .pfeil.offen { transform: rotate(180deg); }
 
-  .actions { display: flex; align-items: center; gap: var(--s-3); flex-wrap: wrap; }
+  /* Die Knopfzeile darf breiter sein als die Textspalte: seit "Anderer
+     Vorschlag" und "Nicht interessiert" Text tragen, brach sonst schon bei
+     1440px der letzte Knopf in eine eigene Zeile. */
+  .actions {
+    display: flex; align-items: center; gap: var(--s-3); flex-wrap: wrap;
+    width: max-content; max-width: calc(100vw - 2 * var(--s-7));
+  }
 
   .btn {
     display: inline-flex; align-items: center; gap: 10px;
@@ -339,12 +409,21 @@
     border: 1px solid rgba(255, 255, 255, 0.14); backdrop-filter: blur(8px);
   }
   .btn.ghost:hover { background: rgba(255, 255, 255, 0.16); }
-  .btn.icon { width: 48px; padding: 0; justify-content: center; font-size: 18px; }
+  /* Zweitrangige Handlungen am Film: nur Rand, leiser als "Details". */
+  .btn.leise {
+    background: transparent; color: var(--text-muted);
+    border: 1px solid rgba(255, 255, 255, 0.14); gap: 8px;
+  }
+  .btn.leise:hover { color: var(--text); border-color: rgba(255, 255, 255, 0.3); }
   .btn:disabled { opacity: 0.5; cursor: wait; }
 
   @media (max-width: 820px) {
-    .hero { height: 72vh; min-height: 480px; padding: 0 var(--s-4) var(--s-7); }
+    .hero {
+      min-height: max(480px, 72vh);
+      padding: calc(var(--topbar-h, 61px) + var(--s-4)) var(--s-4) var(--s-7);
+    }
     .body { max-width: 100%; }
+    .actions { max-width: calc(100vw - 2 * var(--s-4)); }
     .backdrop { object-position: center 12%; }
     .media::after {
       background: linear-gradient(180deg,
@@ -358,10 +437,11 @@
       display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
       overflow: hidden;
     }
-    /* Die Handlung faellt auf dem Handy weg. Mit ihr wuchs der Hero auf
-       ueber 1300px und man scrollte an der halben Startseite vorbei, bevor
-       die erste Reihe kam; nachzulesen ist sie auf der Detailseite. */
-    .handlung { display: none; }
-    .btn { height: 44px; font-size: 14px; }
+    /* Zugeklappt kostet die Handlung auch auf dem Handy nur eine Zeile. */
+    .handlung { padding-left: calc(var(--s-3) + 2px); margin-bottom: var(--s-5); }
+    .btn { height: 44px; font-size: 14px; padding: 0 var(--s-4); }
+    /* Die beiden Zweitknoepfe passen so nebeneinander in 375px. */
+    .btn.leise { padding: 0 var(--s-3); font-size: 13px; gap: 6px; }
+    .btn.ton { right: var(--s-4); bottom: auto; top: calc(var(--topbar-h, 61px) + var(--s-3)); }
   }
 </style>

@@ -1,13 +1,14 @@
 """CinematekAI Backend — Phase 2 with multi-user, characters, collections."""
-import functools, json, logging, os, threading
+import functools, json, logging, os, threading, time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, Response, FileResponse
 from sqlmodel import select, or_
 from sqlalchemy import literal
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Logging VOR den eigenen Modulen einrichten: schon beim Import lesen einige
 # von ihnen die Einstellungen (embeddings z. B. das Einbettungsmodell), und
@@ -17,9 +18,16 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("cinematekai")
 
+# Gesetzt, wenn der Start angehalten wurde (bisher nur: eine Migration ist
+# gescheitert, Wert "migration"). server.py liefert dann statt API und
+# Oberflaeche nur noch eine 503-Erklaerung aus, siehe _startup.
+START_ANGEHALTEN: Optional[str] = None
+
 import anbieter
 import config
 import einstellungen_api
+import konten
+from dateiantwort import GanzeDatei
 import texte
 import jellyfin
 import llm_client
@@ -70,6 +78,11 @@ _T = {
         "kein_trailer": "no trailer",
         "bild_fehlt": "image not available",
         "bild_fehler": "image fetch failed",
+        "bewerten_antwort": "Unbekannte Antwort",
+        "bewerten_modus": "Unbekannter Stapel",
+        "bewerten_abgelaufen": "Das lässt sich nicht mehr rückgängig machen.",
+        "listen_aus": "Schalte zuerst unter „Mein Konto“ die Listen in Jellyfin ein.",
+        "listen_jellyfin": "Jellyfin hat die Liste gerade nicht angenommen. Versuch es später noch einmal.",
     },
     "en": {
         "nicht_eingerichtet": "CinematekAI is not set up yet. An admin sets it up at /setup.",
@@ -95,6 +108,11 @@ _T = {
         "kein_trailer": "No trailer",
         "bild_fehlt": "Image not available",
         "bild_fehler": "Image fetch failed",
+        "bewerten_antwort": "Unknown answer",
+        "bewerten_modus": "Unknown stack",
+        "bewerten_abgelaufen": "This can no longer be undone.",
+        "listen_aus": "First switch on the lists in Jellyfin under “My account”.",
+        "listen_jellyfin": "Jellyfin didn't accept the list just now. Please try again later.",
     },
 }
 
@@ -115,6 +133,17 @@ def _mit_sicht(endpunkt):
         with sichtbarkeit.fuer_aufruf(getattr(user, "id", None)):
             return endpunkt(*args, **kwargs)
     return huelle
+
+
+def _vorlauf_verwerfen(user_id: int) -> None:
+    """Vorberechnete Chat-Antworten verwerfen, wenn sich der Verlauf aendert
+    (chat_engine.vorlauf_verwerfen). Ein Fehler darf die eigentliche Aktion
+    (Bewertung, Favorit, Ausblenden) nie scheitern lassen."""
+    try:
+        from chat_engine import vorlauf_verwerfen
+        vorlauf_verwerfen(user_id)
+    except Exception as e:
+        log.warning("Vorberechnete Chat-Antworten nicht verworfen: %s", e)
 
 
 def _jellyfin_browser_url() -> str:
@@ -155,6 +184,13 @@ app = FastAPI(
     docs_url="/docs" if _API_DOKU else None,
     redoc_url="/redoc" if _API_DOKU else None,
     openapi_url="/openapi.json" if _API_DOKU else None,
+    # FastAPI bringt seit 0.162 OpenTelemetry mit: Spans, Metriken und Logs
+    # (mit Ausnahmetexten) je Anfrage, versendet ueber OTLP, sobald ein SDK
+    # eingerichtet ist oder FASTAPI_OTEL_AUTO_CONFIGURE=true gesetzt wird. Im
+    # Image ist kein SDK, es ging also nichts hinaus - abgeschaltet ist es
+    # trotzdem, damit keine Umgebungsvariable es je einschalten kann.
+    telemetry={"tracing": False, "metrics": False, "logs": False,
+               "operation_spans": False, "auto_configure": False},
 )
 
 # CORS nur, wenn ausdruecklich verlangt. Oberflaeche und API kommen seit
@@ -238,6 +274,7 @@ app.include_router(einstellungen_api.router)
 
 @app.on_event("startup")
 def _startup():
+    global START_ANGEHALTEN
     init_db()
     # Muss nach init_db laufen: create_all legt neue Tabellen an, aendert aber
     # nie bestehende Daten oder Spalten. Genau das machen die Migrationen.
@@ -248,7 +285,21 @@ def _startup():
             for line in res["applied"]:
                 log.info("Migration angewandt: %s", line)
     except Exception as e:
-        log.error("Migrationen fehlgeschlagen: %s", e)
+        # Nicht weiterstarten. Bis 1.2.0 stand hier nur ein Log-Eintrag, und
+        # der neue Code lief auf dem alten Schema weiter - mit Fehlern an
+        # Stellen, die nichts mit der Ursache zu tun haben, und mit einem
+        # Abgleich, der in halb passende Tabellen schreibt. Jetzt laeuft
+        # nichts weiter (kein Abgleich, kein Zeitplan, kein Vorwaermen), und
+        # server.py beantwortet jede Anfrage mit 503 und einer Erklaerung.
+        # Der Container bleibt dabei "unhealthy" statt neu zu starten: ein
+        # Neustart scheiterte an derselben Stelle wieder.
+        START_ANGEHALTEN = "migration"
+        log.exception("Migrationen fehlgeschlagen: %s", e)
+        log.error("CinematekAI bleibt angehalten: Die Migrationen dieses Starts sind "
+                  "zurueckgenommen, die Daten unveraendert. Ursache siehe oben. "
+                  "Rueckweg: die vorherige Version wieder starten. Bis dahin "
+                  "beantwortet der Dienst jede Anfrage mit 503.")
+        return
     # Vektorspeicher: einen Export der Chroma-Vektoren von 1.0.x uebernehmen
     # und die Marken 'embedded' angleichen (embeddings.beim_start). Nach den
     # Migrationen (Tabelle aus 007) und vor Vorwaermen und Zeitplan, die sonst
@@ -369,7 +420,11 @@ def do_login(body: LoginRequest, response: Response):
     # Lebensdauer = Sitzungsdauer aus den Einstellungen (vorher fest 30 Tage);
     # dieselben Parameter wie bei der Einrichtung, deshalb ein gemeinsamer Helfer.
     sitzungs_cookie_setzen(response, result["token"])
-    # After login, sync watch state + series progress for this user
+    # After login, sync watch state + series progress for this user.
+    # Scheitert das beim ersten Mal, sieht die Person nichts (sichtbarkeit.py),
+    # bis _abgleich_nachholen es geschafft hat. Der Zeitstempel verhindert,
+    # dass das /auth/me direkt nach der Anmeldung es sofort wieder versucht.
+    _abgleich_versucht(result["user_id"])
     try:
         sync_watch_state(result["user_id"])
     except Exception as e:
@@ -398,6 +453,9 @@ def do_logout(request: Request, response: Response):
 def me(user: Optional[User] = Depends(get_current_user_or_none)):
     if not user:
         return {"logged_in": False}
+    ausstehend = sichtbarkeit.ausstehend(user.id)
+    if ausstehend:
+        _abgleich_nachholen(user.id, ausstehend)
     return {
         "logged_in": True,
         "user_id": user.id,
@@ -407,11 +465,142 @@ def me(user: Optional[User] = Depends(get_current_user_or_none)):
         # Eigene Wahl oder Vorgabe; "sprache_gewaehlt" sagt, ob es eine eigene ist.
         "sprache": texte.fuer_nutzer(user),
         "sprache_gewaehlt": bool(texte.normalisieren(getattr(user, "language", ""))),
+        # Macht bei "Gemeinsam schauen" mit (gemeinsam.py); schon entschieden;
+        # und ob es ueberhaupt andere Konten gibt — ohne sie fragt der
+        # Hinweis gar nicht erst nach. Wer die anderen sind, steht hier nicht.
+        "gemeinsam": bool(getattr(user, "gemeinsam", False)),
+        "gemeinsam_gefragt": bool(getattr(user, "gemeinsam_gefragt", False)),
+        "gemeinsam_andere": _andere_konten(user.id),
+        # Wartende "Gemeinsam gesehen"-Nachfragen und -Hinweise (nur die
+        # Anzahl; die Liste holt die Oberflaeche bei Bedarf).
+        "gesehen_offen": _gesehen_offen(user.id),
+        # Offene Wisch-/Veto-Runden, in denen die Person noch abstimmen kann.
+        "runden_offen": _runden_offen(user.id) if getattr(user, "gemeinsam", False) else 0,
+        # Noch kein Abgleich mit Jellyfin: bis dahin ist alles verborgen. Die
+        # Oberflaeche zeigt einen Hinweis und fragt hier regelmaessig nach;
+        # jede Nachfrage stoesst den Abgleich erneut an (hoechstens einmal
+        # je _NACHHOL_ABSTAND).
+        "abgleich_ausstehend": bool(ausstehend),
+        # Welche: ["movie"], ["series"] oder beide - fuer den Text des Hinweises.
+        "abgleich_typen": sorted(ausstehend),
+        # Nur fuer Admins: scheitert das Hauptmodell gerade in Folge? Die
+        # Oberflaeche setzt dann einen Punkt an "Admin"; die Einzelheiten
+        # holt die Admin-Seite (/admin/ki-warnung).
+        "ki_warnung": bool(user.is_admin and _ki_warnung()),
+        # Neues Konto mit kaum Signalen: die Startseite bietet den Quick
+        # Start an (bewerten.schnellstart_vorschlagen).
+        "schnellstart": _schnellstart(user.id),
+        # Trailer-Modus nicht "off": die Startseite darf den Clip beim Film
+        # des Tages laden (sonst fragt sie gar nicht erst danach).
+        "trailer": _trailer_abspielen(),
         # Fuer den Abspann der Oberflaeche. Hier und nicht in /app-info: diese
         # Abfrage stellt die Oberflaeche ohnehin bei jedem Laden und nach jeder
         # Anmeldung, /app-info dagegen prueft dabei die KI-Dienste.
         "version": config.VERSION,
     }
+
+
+def _trailer_abspielen() -> bool:
+    import trailerclips
+    try:
+        return trailerclips.abspielen()
+    except Exception:
+        return True
+
+
+def _schnellstart(user_id: int) -> bool:
+    try:
+        import bewerten
+        return bewerten.schnellstart_vorschlagen(user_id)
+    except Exception:
+        return False
+
+
+def _ki_warnung() -> bool:
+    try:
+        import ki_protokoll
+        return ki_protokoll.warnung(nur_ob=True) is not None
+    except Exception:
+        return False
+
+
+# Abgleich nachholen, wenn er bei der Anmeldung scheiterte (Jellyfin kurz weg,
+# Zeitueberschreitung). Ohne ihn saehe die Person bis zur naechsten Nacht nichts.
+# Hoechstens ein Versuch je Person und Minute, nie zwei gleichzeitig: /auth/me
+# kommt bei jedem Laden und alle paar Sekunden aus jedem offenen Tab.
+_NACHHOL_ABSTAND = 60.0
+_nachhol_sperre = threading.Lock()
+_nachhol_zuletzt: dict[int, float] = {}
+_nachhol_laeuft: set[int] = set()
+
+
+def _abgleich_versucht(user_id: int) -> None:
+    with _nachhol_sperre:
+        _nachhol_zuletzt[user_id] = time.monotonic()
+
+
+def _abgleich_nachholen(user_id: int, typen: frozenset) -> bool:
+    """Fehlenden Abgleich im Hintergrund anstossen. Rueckgabe: ob ein Versuch
+    gestartet wurde (sonst lief gerade einer oder der letzte ist zu frisch)."""
+    jetzt = time.monotonic()
+    with _nachhol_sperre:
+        zuletzt = _nachhol_zuletzt.get(user_id)
+        if user_id in _nachhol_laeuft or (zuletzt is not None and jetzt - zuletzt < _NACHHOL_ABSTAND):
+            return False
+        _nachhol_zuletzt[user_id] = jetzt
+        _nachhol_laeuft.add(user_id)
+
+    def lauf():
+        try:
+            for typ, fn in ((sichtbarkeit.FILM, sync_watch_state),
+                            (sichtbarkeit.SERIE, sync_series_progress)):
+                if typ not in typen:
+                    continue
+                try:
+                    fn(user_id)
+                except Exception as e:
+                    log.warning("Abgleich fuer user=%s (%s) nachgeholt, gescheitert: %s",
+                                user_id, typ, e)
+                # Scheiterte der volle Sync vor dem Speichern der Rechte (beim
+                # Serien-Sync etwa an der Abfrage der Folgenzahlen), wenigstens
+                # die Rechte mit der leichten Abfrage holen. Den Sehstand
+                # bringt dann der naechste regulaere Sync.
+                if typ in sichtbarkeit.ausstehend(user_id):
+                    try:
+                        sichtbarkeit.abgleichen(user_id, typ)
+                    except Exception as e:
+                        log.warning("Rechte fuer user=%s (%s) auch einzeln nicht geholt: %s",
+                                    user_id, typ, e)
+        finally:
+            with _nachhol_sperre:
+                _nachhol_laeuft.discard(user_id)
+
+    threading.Thread(target=lauf, daemon=True, name=f"abgleich-{user_id}").start()
+    return True
+
+
+def _andere_konten(user_id: int) -> bool:
+    with get_session() as s:
+        return s.exec(select(User.id).where(User.id != user_id)).first() is not None
+
+
+def _gesehen_offen(user_id: int) -> int:
+    # Darf /auth/me nie scheitern lassen - sonst gaelte die Person als abgemeldet.
+    try:
+        import gemeinsam_gesehen
+        return gemeinsam_gesehen.anzahl(user_id)
+    except Exception as e:
+        log.warning("Gemeinsam gesehen: Anzahl nicht ermittelt: %s", e)
+        return 0
+
+
+def _runden_offen(user_id: int) -> int:
+    try:
+        import runden
+        return runden.offene_einladungen(user_id)
+    except Exception as e:
+        log.warning("Runden: Anzahl nicht ermittelt: %s", e)
+        return 0
 
 
 class SpracheRequest(BaseModel):
@@ -499,17 +688,31 @@ def remove_user(user_id: int, admin: User = Depends(require_admin)):
         # Deleting the last remaining admin would lock everyone out of admin ops
         if user.is_admin and _remaining_admin_count_excluding(s, user.id) == 0:
             raise HTTPException(400, _text("einziger_admin"))
-        # Delete sessions
-        for sess in s.exec(select(UserSession).where(UserSession.user_id == user_id)).all():
-            s.delete(sess)
-        # Delete watch states
-        for ws in s.exec(select(WatchState).where(WatchState.user_id == user_id)).all():
-            s.delete(ws)
-        # Sichtbare Titel ebenso: sonst erbte ein spaeter angelegtes Konto mit
-        # derselben internen ID die Rechte des entfernten.
-        sichtbarkeit.entfernen(s, user_id)
+        # Listen in Jellyfin (wiedergabelisten.py) zuerst: danach kennt die
+        # App ihre IDs nicht mehr. Was Jellyfin gerade nicht loescht, bleibt
+        # dort stehen - das Konto wird trotzdem entfernt.
+        try:
+            import wiedergabelisten
+            offen = wiedergabelisten.entfernen(user_id)["offen"]
+            if offen:
+                log.warning("Konto %s entfernt, %d Liste(n) in Jellyfin nicht geloescht", user_id, offen)
+        except Exception as e:
+            log.warning("Listen in Jellyfin von Konto %s nicht entfernt: %s", user_id, e)
+        # ALLES loeschen, was an der Person haengt (konten.py). Bis 1.2.0
+        # wurden nur Sitzungen, Sehstand und (seit 1.0.1) die Rechte
+        # geloescht - und SQLite vergab die ID neu, das naechste Konto erbte
+        # den Rest. Fremdschluessel sind nicht eingeschaltet, nichts kaskadiert.
+        konten.daten_loeschen(s, user_id)
         s.delete(user)
-        s.commit()
+        # Commit samt Markierung "verworfen" unter einer Sperre: ein Auftrag,
+        # der danach noch fuer die Person schreiben will, sieht sie sicher.
+        sichtbarkeit.commit_und_verwerfen(s, user_id)
+    with _nachhol_sperre:
+        _nachhol_zuletzt.pop(user_id, None)
+    # Markiert die Antworten auch als verworfen: ein Vorlauf, der gerade fuer
+    # die Person rechnet, speichert sein Ergebnis dann nicht mehr.
+    _vorlauf_verwerfen(user_id)
+    konten.profil_loeschen(user_id)
     return {"ok": True}
 
 
@@ -595,8 +798,11 @@ def list_movies(
     q: Optional[str] = None,
     genre: Optional[str] = None,
     year: Optional[int] = None,
+    decade: Optional[int] = Query(None, ge=1800, le=2200),
     played: Optional[bool] = None,
     favorites_only: bool = False,
+    # Merkliste wie bei den Serien (bis 12/2026 hatten nur die Serien den Filter).
+    watchlist_only: bool = False,
     # Tonsprache als ISO-Kuerzel ("de"). Der Filter gehoert ins SQL und nicht
     # in die Oberflaeche: die Liste kommt seitenweise (limit/offset), ein
     # Nachfiltern im Browser wuerde also nur die gerade geladene Seite
@@ -628,8 +834,15 @@ def list_movies(
             stmt = stmt.where(Movie.genres.ilike(f"%{genre}%"))
         if year is not None:
             stmt = stmt.where(Movie.year == year)
+        # Jahrzehnt statt achtzig Einzeljahren im Filter (Testbericht).
+        if decade is not None:
+            stmt = stmt.where(Movie.year >= decade, Movie.year < decade + 10)
         if audio_lang:
             stmt = stmt.where(_hat_sprache(Movie.audio_languages, audio_lang))
+        if watchlist_only:
+            from sqlalchemy import and_, exists
+            stmt = stmt.where(exists().where(and_(Watchlist.user_id == user.id,
+                                                  Watchlist.item_id == Movie.id)))
 
         if sort == "ai_match":
             # Ordering happens in-python after scoring against the user profile.
@@ -637,13 +850,26 @@ def list_movies(
             movies = s.exec(stmt).all()
         else:
             col = {
-                "name": Movie.name,
+                "name": Movie.name.collate("natuerlich"),
                 "year": Movie.year,
                 "rating": Movie.community_rating,
                 "added": Movie.date_added,
                 "last_played": Movie.date_added,  # placeholder, real sort by ws below
             }[sort]
-            stmt = stmt.order_by(col.desc() if order == "desc" else col.asc())
+            if q and sort == "name" and order == "asc":
+                # Suche: Treffer im Titel zuerst (Anfang vor Mitte), dann die
+                # Reihe, dann Personen und Handlung. Vorher stand bei "Ocean"
+                # Casino Royale vor den Ocean's-Filmen - alphabetisch.
+                from sqlalchemy import case
+                rang = case((Movie.name.ilike(f"{q}%"), 0), (Movie.name.ilike(f"%{q}%"), 1),
+                            (Movie.collection_names.ilike(f"%{q}%"), 2), else_=3)
+                # Innerhalb einer Stufe Teile derselben Reihe zusammen und in
+                # der Reihenfolge ihres Erscheinens: bei "Ocean" stand sonst
+                # "Ocean's 13" vor "Ocean's 8" vor "Ocean's Eleven".
+                stmt = stmt.order_by(rang, Movie.collection_names.collate("natuerlich").asc(),
+                                     Movie.year.asc(), Movie.name.collate("natuerlich").asc())
+            else:
+                stmt = stmt.order_by(col.desc() if order == "desc" else col.asc())
             movies = s.exec(stmt.offset(offset).limit(limit)).all()
         alle = select(Movie.id)
         if sichtbar is not None:
@@ -808,13 +1034,12 @@ def get_movie_detail(movie_id: str, user: User = Depends(require_user)):
         "collections": [c for c in m.collection_names.split(",") if c],
         "rating": m.community_rating,
     }
-    match_reason = _mechanical_reason(profile, film_dict, user.id)
+    match_reason = _mechanical_reason(profile, film_dict, user.id, item_id=m.id)
 
-    # Spoiler-free blurb: tagline first, else first sentence of overview
+    # Nur eine echte Tagline. Frueher stand ersatzweise der erste Satz der
+    # Handlung da - der las sich wie ein Untertitel und stand dann direkt
+    # darunter noch einmal (Testbericht).
     tagline = (m.tagline or "").strip()
-    if not tagline and m.overview:
-        first = m.overview.split(".")[0].strip()
-        tagline = first + ("." if first and not first.endswith(".") else "")
 
     return {
         "movie": {
@@ -900,6 +1125,8 @@ def _collection_progress(s, user_id: int, collection_id: str,
             "poster_url": f"/image/{mv.id}",
         })
 
+    # Kann der aktuelle Film sein (dann mit is_current); die Detailseite zeigt
+    # in dem Fall "Das ist dein naechster Teil" statt eines Links auf sich selbst.
     next_unwatched = next((p for p in parts if not p["played"]), None)
     return {
         "parts": parts,
@@ -971,6 +1198,7 @@ def toggle_favorite(
         log.warning("Jellyfin favorite sync failed for %s/%s: %s",
                     user.jellyfin_username, movie_id, e)
         jf_warning = str(e)
+    _vorlauf_verwerfen(user.id)
 
     return {
         "movie_id": movie_id,
@@ -1005,12 +1233,15 @@ def set_movie_rating(movie_id: str, body: RatingRequest,
 
     with get_session() as s:
         # Verborgen = 404, aus demselben Grund wie beim Favoriten.
-        if not s.get(Movie, movie_id) or not sichtbarkeit.laden(user.id).film(movie_id):
+        film = s.get(Movie, movie_id)
+        if not film or not sichtbarkeit.laden(user.id).film(movie_id):
             raise HTTPException(404, _text("film_fehlt"))
+        jahr = film.year
         ws = s.get(WatchState, (user.id, movie_id))
         if ws is None:
             ws = WatchState(user_id=user.id, movie_id=movie_id)
             s.add(ws)
+        war_gesehen = bool(ws.played)
         ws.user_rating = body.rating
         ws.updated_at = datetime.utcnow()
         s.commit()
@@ -1023,15 +1254,128 @@ def set_movie_rating(movie_id: str, body: RatingRequest,
                     user.jellyfin_username, movie_id, e)
         jf_warning = str(e)
 
+    # Wer einen Film bewertet, hat ihn gesehen - so haelt es die Bewerten-
+    # Seite seit Paket 3 ("Kennst du die?"). Bis 12/2026 markierte die
+    # Detailseite ihn trotzdem nicht: im Test war ein bewerteter Film danach
+    # weiter "ungesehen" und kam wieder als Vorschlag. Datum wie beim
+    # Bewerten weit zurueck, damit er nicht als "zuletzt gesehen" gilt.
+    # Wertung entfernen nimmt "gesehen" nicht zurueck.
+    markiert = False
+    if body.rating is not None and not war_gesehen:
+        import bewerten
+        import gemeinsam_gesehen
+        try:
+            markiert = gemeinsam_gesehen._schreiben(
+                user, movie_id, bewerten.altes_datum(jahr)) is not None
+        except Exception as e:
+            log.warning("Nach Bewertung nicht als gesehen markiert (%s): %s", movie_id, e)
+
     # Eine neue Bewertung aendert das Profil — alte Empfehlungen verwerfen.
+    # Der Film des Tages samt Kurator-Text bleibt (siehe invalidate_user_cache).
     try:
         from recommendations import invalidate_user_cache
-        invalidate_user_cache(user.id)
+        invalidate_user_cache(user.id, tagesauswahl=False)
     except Exception:
         pass
+    _vorlauf_verwerfen(user.id)
 
-    return {"movie_id": movie_id, "rating": body.rating,
+    return {"movie_id": movie_id, "rating": body.rating, "als_gesehen_markiert": markiert,
             "jellyfin_synced": jf_warning is None, "jellyfin_warning": jf_warning}
+
+
+# ---------------------------------------------------------------------------
+# Bewerten-Seite (bewerten.py): Stapel, Antworten, Rueckgaengig, Meine Bewertungen
+# ---------------------------------------------------------------------------
+
+class BewertenAntwort(BaseModel):
+    id: str
+    typ: str = "movie"                  # movie | series
+    antwort: str                        # nicht_meins | mag_ich | liebe_ich
+    # True = "kenne ich": ein ungesehener Film wird in Jellyfin als gesehen
+    # markiert (Stapel "Kennst du die?" und Quick Start).
+    gesehen: bool = False
+
+
+class BewertenToken(BaseModel):
+    token: str
+
+
+class BewertenTitel(BaseModel):
+    id: str
+    typ: str = "movie"
+
+
+class BewertenFavorit(BaseModel):
+    id: str
+    typ: str = "movie"
+    favorite: bool
+
+
+def _bewerten_fehler(e, typ: str = "movie") -> HTTPException:
+    if e.code == "fehlt":
+        return HTTPException(404, _text("serie_fehlt" if typ == "series" else "film_fehlt"))
+    if e.code == "abgelaufen":
+        return HTTPException(410, _text("bewerten_abgelaufen"))
+    return HTTPException(400, _text("bewerten_modus" if e.code == "modus" else "bewerten_antwort"))
+
+
+def _id_liste(roh: str, hoechstens: int = 500) -> list[str]:
+    return [x for x in (roh or "").split(",") if x][:hoechstens]
+
+
+@app.get("/bewerten/stapel")
+def bewerten_stapel(modus: str = Query("kennst", pattern="^(start|kennst|gesehen|serien)$"),
+                    n: int = Query(10, ge=1, le=30), ohne: str = "", unbekannt: str = "",
+                    user: User = Depends(require_user)):
+    """Die naechsten Karten eines Stapels. ``ohne``/``unbekannt``: in dieser
+    Runde gezeigte bzw. mit "Kenne ich nicht" beantwortete IDs (Komma)."""
+    import bewerten
+    try:
+        return bewerten.stapel(user.id, modus, n, _id_liste(ohne), _id_liste(unbekannt))
+    except bewerten.BewertenFehler as e:
+        raise _bewerten_fehler(e)
+
+
+@app.post("/bewerten/antwort")
+def bewerten_antwort(body: BewertenAntwort, user: User = Depends(require_user)):
+    import bewerten
+    try:
+        return bewerten.antworten(user.id, body.typ, body.id, body.antwort, gesehen=body.gesehen)
+    except bewerten.BewertenFehler as e:
+        raise _bewerten_fehler(e, body.typ)
+
+
+@app.post("/bewerten/rueckgaengig")
+def bewerten_rueckgaengig(body: BewertenToken, user: User = Depends(require_user)):
+    import bewerten
+    try:
+        return bewerten.rueckgaengig(user.id, body.token)
+    except bewerten.BewertenFehler as e:
+        raise _bewerten_fehler(e)
+
+
+@app.post("/bewerten/entfernen")
+def bewerten_entfernen(body: BewertenTitel, user: User = Depends(require_user)):
+    import bewerten
+    try:
+        return bewerten.entfernen(user.id, body.typ, body.id)
+    except bewerten.BewertenFehler as e:
+        raise _bewerten_fehler(e, body.typ)
+
+
+@app.post("/bewerten/favorit")
+def bewerten_favorit(body: BewertenFavorit, user: User = Depends(require_user)):
+    import bewerten
+    try:
+        return bewerten.favorit(user.id, body.typ, body.id, body.favorite)
+    except bewerten.BewertenFehler as e:
+        raise _bewerten_fehler(e, body.typ)
+
+
+@app.get("/bewerten/meine")
+def bewerten_meine(user: User = Depends(require_user)):
+    import bewerten
+    return bewerten.meine(user.id)
 
 
 @app.get("/recommendations/by-time")
@@ -1089,7 +1433,8 @@ def recommendations_by_time(
     ])
     for it in hydrated:
         it["match_score"] = _match(it["movie_id"])
-    picked = _pick_diverse(hydrated, n=k)
+    from inhaltsfilter import ohne_heikles
+    picked = _pick_diverse(ohne_heikles(hydrated), n=k)
 
     return {
         "minutes": minutes,
@@ -1097,7 +1442,54 @@ def recommendations_by_time(
         "max_runtime_min": minutes,
         "pool_size": len(candidates),
         "results": picked,
+        "folgen": _naechste_folgen(user.id, minutes, sicht),
     }
+
+
+# Hoechstens so viele Serienfolgen in "Ich habe X Minuten".
+ZEIT_MAX_FOLGEN = 6
+
+
+def _naechste_folgen(user_id: int, minuten: int, sicht) -> list[dict]:
+    """Die naechste Folge laufender Serien, die ins Zeitfenster passt
+    (Testbericht: "Bis 60 min" kannte nur Filme). Laenge der Folge selbst,
+    sonst der Durchschnitt der Serie; ohne beides keine Angabe und kein
+    Vorschlag - das Budget gilt hart wie bei den Filmen.
+
+    Wie "Weiterschauen": laufende Serien, liegengelassene nur nach
+    ausdruecklichem "Weitermachen", "Weg" nie."""
+    with get_session() as s:
+        rows = s.exec(select(SeriesProgress)
+                      .where(SeriesProgress.user_id == user_id)
+                      .where(SeriesProgress.state.in_(["watching", "abandoned"]))
+                      .where(SeriesProgress.next_up_id != None)).all()   # noqa: E711
+        out = []
+        for sp in rows:
+            if _coq_entschieden(sp, nur="drop"):
+                continue
+            if sp.state == "abandoned" and not _coq_entschieden(sp, nur="keep"):
+                continue
+            ser = s.get(Series, sp.series_id)
+            if not ser or not sicht.serie(ser.id):
+                continue
+            ep = s.get(Episode, sp.next_up_id)
+            laenge = (ep.runtime_min if ep and ep.runtime_min else None) or ser.runtime_min_avg
+            if not laenge or laenge > minuten:
+                continue
+            out.append({
+                "series_id": ser.id, "name": ser.name, "year": ser.year,
+                "episode_id": sp.next_up_id,
+                "label": sp.next_up_label or "",
+                "episode_name": ep.name if ep else "",
+                "runtime_min": laenge,
+                "geschaetzt": not (ep and ep.runtime_min),
+                "poster_url": f"/image/{ser.id}",
+                "play_url": oeffentlicher_link(sp.next_up_id),
+                "detail_url": f"/series/{ser.id}",
+                "last_played": sp.last_played.isoformat() if sp.last_played else None,
+            })
+    out.sort(key=lambda it: it["last_played"] or "", reverse=True)
+    return out[:ZEIT_MAX_FOLGEN]
 
 
 class WatchlistRequest(BaseModel):
@@ -1119,6 +1511,9 @@ def toggle_watchlist(item_id: str, body: WatchlistRequest,
         elif not body.on and row is not None:
             s.delete(row)
         s.commit()
+    if body.media_type == "movie":
+        import wiedergabelisten
+        wiedergabelisten.spaeter(user.id, "merkliste")
     return {"item_id": item_id, "on": body.on}
 
 
@@ -1156,6 +1551,11 @@ def dismiss_item(item_id: str, body: DismissRequest,
     """
     days = max(1, min(int(body.days or 60), 3650))
     until = datetime.utcnow() + timedelta(days=days)
+    try:
+        from recommendations import tagesauswahl_sichern
+        tagesauswahl_sichern(user.id, item_id)
+    except Exception as e:
+        log.warning("Tagesauswahl nicht gesichert: %s", e)
     with get_session() as s:
         row = s.get(NotInterested, (user.id, item_id))
         if row is None:
@@ -1165,10 +1565,40 @@ def dismiss_item(item_id: str, body: DismissRequest,
         s.commit()
     try:
         from recommendations import invalidate_user_cache
-        invalidate_user_cache(user.id)
+        invalidate_user_cache(user.id, tagesauswahl=False)
     except Exception:
         pass
+    _vorlauf_verwerfen(user.id)
+    import wiedergabelisten
+    wiedergabelisten.spaeter(user.id, "fuer_dich")
     return {"item_id": item_id, "hidden_until": until.isoformat(), "days": days}
+
+
+@app.get("/recommendations/dismissed")
+def list_dismissed(user: User = Depends(require_user)):
+    """Ausgeblendete Titel ("Nicht interessiert"), die noch nicht abgelaufen
+    sind - zum Zurueckholen. Vorher liess sich ein ausgeblendeter Titel nur
+    direkt nach dem Klick per Rueckgaengig wiederholen (Testbericht).
+
+    Nur sichtbare Titel: was das Konto nicht (mehr) sehen darf, bleibt
+    gespeichert, wird aber nicht gezeigt - wie bei der Merkliste."""
+    jetzt = datetime.utcnow()
+    with get_session() as s:
+        rows = s.exec(select(NotInterested)
+                      .where(NotInterested.user_id == user.id)
+                      .where(NotInterested.until > jetzt)).all()
+    from recommendations import _hydrate
+    bis = {r.item_id: r for r in rows}
+    items = sichtbarkeit.laden(user.id).filtern(
+        _hydrate([{"movie_id": r.item_id, "score": 0.0} for r in rows]))
+    # Folgen sind nie ausblendbar gewesen; falls doch eine drinsteht, nicht zeigen.
+    items = [it for it in items if it.get("media_type") in ("movie", "series")]
+    for it in items:
+        r = bis[it["movie_id"]]
+        it["hidden_until"] = r.until.isoformat()
+        it["hidden_at"] = r.created_at.isoformat() if r.created_at else None
+    items.sort(key=lambda it: it.get("hidden_at") or "", reverse=True)
+    return {"count": len(items), "items": items}
 
 
 @app.delete("/recommendations/dismiss/{item_id}")
@@ -1179,10 +1609,16 @@ def undismiss_item(item_id: str, user: User = Depends(require_user)):
             s.delete(row)
             s.commit()
     try:
-        from recommendations import invalidate_user_cache
-        invalidate_user_cache(user.id)
-    except Exception:
-        pass
+        from recommendations import invalidate_user_cache, tagesauswahl_zurueck
+        invalidate_user_cache(user.id, tagesauswahl=False)
+        # War es der Film des Tages, kommt die Auswahl von vor dem Ausblenden
+        # zurueck - auch nach dem Neuladen, nicht nur im Browser.
+        tagesauswahl_zurueck(user.id, item_id)
+    except Exception as e:
+        log.warning("Tagesauswahl nach Rueckgaengig nicht zurueckgeholt: %s", e)
+    _vorlauf_verwerfen(user.id)
+    import wiedergabelisten
+    wiedergabelisten.spaeter(user.id, "fuer_dich")
     return {"item_id": item_id, "dismissed": False}
 
 
@@ -1195,13 +1631,28 @@ def list_series(
     user: User = Depends(require_user),
     q: Optional[str] = None,
     genre: Optional[str] = None,
+    # Filter wie in der Filmliste (Testbericht). Alle im SQL, damit
+    # limit/offset und die Trefferzahl zur gefilterten Liste passen.
+    decade: Optional[int] = Query(None, ge=1800, le=2200),
+    audio_lang: Optional[str] = Query(None, pattern="^[a-z]{2,3}$"),
+    # neu = nie angefangen, angefangen = laufend oder liegengelassen,
+    # durch = alle Folgen gesehen (Zustaende aus sync.sync_series_progress).
+    fortschritt: Optional[str] = Query(None, pattern="^(neu|angefangen|durch)$"),
+    favorites_only: bool = False,
+    watchlist_only: bool = False,
     sort: str = Query("name", pattern="^(name|year|rating|added|ai_match)$"),
     order: str = Query("asc", pattern="^(asc|desc)$"),
     limit: int = Query(500, ge=1, le=5000),
     offset: int = Query(0, ge=0),
 ):
+    from sqlalchemy import and_, exists
     # Wie bei /movies: Sichtbarkeit im SQL, damit Seiten und total stimmen.
     sichtbar = sichtbarkeit.laden(user.id).sql(Series.id, sichtbarkeit.SERIE)
+
+    def stand(*bedingungen):
+        return exists().where(and_(SeriesProgress.user_id == user.id,
+                                   SeriesProgress.series_id == Series.id, *bedingungen))
+
     with get_session() as s:
         stmt = select(Series)
         if sichtbar is not None:
@@ -1217,12 +1668,27 @@ def list_series(
             ))
         if genre:
             stmt = stmt.where(Series.genres.ilike(f"%{genre}%"))
+        if decade is not None:
+            stmt = stmt.where(Series.year >= decade, Series.year < decade + 10)
+        if audio_lang:
+            stmt = stmt.where(_hat_sprache(Series.audio_languages, audio_lang))
+        if fortschritt == "neu":
+            stmt = stmt.where(~stand(SeriesProgress.state.in_(["watching", "abandoned", "completed"])))
+        elif fortschritt == "angefangen":
+            stmt = stmt.where(stand(SeriesProgress.state.in_(["watching", "abandoned"])))
+        elif fortschritt == "durch":
+            stmt = stmt.where(stand(SeriesProgress.state == "completed"))
+        if favorites_only:
+            stmt = stmt.where(stand(SeriesProgress.is_favorite == True))   # noqa: E712
+        if watchlist_only:
+            stmt = stmt.where(exists().where(and_(Watchlist.user_id == user.id,
+                                                  Watchlist.item_id == Series.id)))
 
         if sort == "ai_match":
             rows = s.exec(stmt).all()
         else:
             col = {
-                "name": Series.name, "year": Series.year,
+                "name": Series.name.collate("natuerlich"), "year": Series.year,
                 "rating": Series.community_rating, "added": Series.date_added,
             }[sort]
             stmt = stmt.order_by(col.desc() if order == "desc" else col.asc())
@@ -1257,7 +1723,7 @@ def list_series(
         sp = progress_map.get(sid)
         if not sp:
             return {"state": "not_started", "episodes_watched": 0,
-                    "is_favorite": False, "next_up_label": ""}
+                    "is_favorite": False, "next_up_label": "", "user_rating": None}
         return {
             "state": sp.state,
             "episodes_watched": sp.episodes_watched,
@@ -1266,6 +1732,7 @@ def list_series(
             "next_up_id": sp.next_up_id,
             "last_played": sp.last_played.isoformat() if sp.last_played else None,
             "is_favorite": sp.is_favorite,
+            "user_rating": sp.user_rating,
         }
 
     items = []
@@ -1365,12 +1832,9 @@ def get_series_detail(series_id: str, user: User = Depends(require_user)):
         "rating": ser.community_rating,
         "media_type": "series",
     }
-    match_reason = _mechanical_reason(profile, series_dict, user.id)
+    match_reason = _mechanical_reason(profile, series_dict, user.id, item_id=ser.id)
 
-    tagline = (ser.tagline or "").strip()
-    if not tagline and ser.overview:
-        first = ser.overview.split(".")[0].strip()
-        tagline = first + ("." if first and not first.endswith(".") else "")
+    tagline = (ser.tagline or "").strip()   # nur echte Tagline, s. Filmdetail
 
     return {
         "series": {
@@ -1410,7 +1874,30 @@ def get_series_detail(series_id: str, user: User = Depends(require_user)):
             "last_played": sp.last_played.isoformat() if sp and sp.last_played else None,
             "is_favorite": sp.is_favorite if sp else False,
         },
+        # Wie watch_state auf der Filmseite: Sterne, Merkliste und
+        # Ausgeblendet gab es fuer Serien bisher nicht (Testbericht).
+        "watch_state": {
+            "user_rating": sp.user_rating if sp else None,
+            "favorite": sp.is_favorite if sp else False,
+            "watchlist": _on_watchlist(user.id, series_id),
+            "dismissed_until": _dismissed_until(user.id, series_id),
+        },
     }
+
+
+@app.post("/series/{series_id}/rating")
+def set_series_rating(series_id: str, body: RatingRequest,
+                      user: User = Depends(require_user)):
+    """Sterne fuer eine Serie - wie /movies/{id}/rating, gespeichert in
+    SeriesProgress.user_rating (Migration 12) und nach Jellyfin gespiegelt.
+    Verborgen = 404 wie ueberall."""
+    if body.rating is not None and not (0 <= body.rating <= 10):
+        raise HTTPException(400, _text("bewertung_bereich"))
+    import bewerten
+    try:
+        return bewerten.wertung_setzen(user.id, "series", series_id, body.rating)
+    except bewerten.BewertenFehler as e:
+        raise _bewerten_fehler(e, "series")
 
 
 @app.get("/home/continue-or-quit")
@@ -1435,6 +1922,12 @@ def continue_or_quit(user: User = Depends(require_user)):
             .where(SeriesProgress.episodes_watched <= 3)
         ).all()
         for sp in sp_rows:
+            # Schon entschieden (und seitdem nicht weitergeschaut)? Dann nicht
+            # erneut fragen - "Weitermachen" erst nach COQ_PAUSE_TAGE wieder.
+            if _coq_entschieden(sp, nur="drop") or (
+                    _coq_entschieden(sp, nur="keep") and sp.coq_am
+                    and sp.coq_am > datetime.utcnow() - timedelta(days=COQ_PAUSE_TAGE)):
+                continue
             # Der Fortschritt bleibt nach entzogener Freigabe stehen; gezeigt
             # wird die Serie trotzdem nicht.
             if not sicht.serie(sp.series_id):
@@ -1464,6 +1957,17 @@ def continue_or_quit(user: User = Depends(require_user)):
     return {"items": items}
 
 
+# "Weitermachen" fragt fruehestens nach so vielen Tagen erneut.
+COQ_PAUSE_TAGE = 30
+
+
+def _coq_entschieden(sp, nur: str) -> bool:
+    """Gilt die Entscheidung ``nur`` ('keep'/'drop') fuer diese Serie noch?
+    Nicht mehr, sobald seitdem weitere Folgen gesehen wurden."""
+    return (getattr(sp, "coq_entscheidung", "") == nur
+            and int(sp.episodes_watched or 0) <= int(getattr(sp, "coq_folgen", 0) or 0))
+
+
 class CoQDecisionRequest(BaseModel):
     decision: str   # 'keep' | 'drop'
 
@@ -1479,26 +1983,27 @@ def coq_decision(
        drop → mark as 'abandoned' locally (does NOT touch Jellyfin)."""
     if body.decision not in ("keep", "drop"):
         raise HTTPException(400, _text("entscheidung"))
+    # Bis 1.2.0 stand die Entscheidung in ``state`` - der Sync setzte sie
+    # jede Nacht zurueck, und die Antwort las ``sp.state`` nach dem Schliessen
+    # der Sitzung (abgelaufenes Objekt -> HTTP 500, die Karte blieb stehen).
     with get_session() as s:
         sp = s.get(SeriesProgress, (user.id, series_id))
         if not sp:
             raise HTTPException(404, _text("fortschritt_fehlt"))
-        if body.decision == "drop":
-            sp.state = "abandoned"
-        else:
-            # keep — bump updated_at so the row drops out of CoQ for a while
-            sp.state = "watching"
-        sp.updated_at = datetime.utcnow()
+        sp.coq_entscheidung = body.decision
+        sp.coq_am = datetime.utcnow()
+        sp.coq_folgen = int(sp.episodes_watched or 0)
+        s.add(sp)
         s.commit()
-    return {"series_id": series_id, "decision": body.decision, "state": sp.state}
+    return {"series_id": series_id, "decision": body.decision}
 
 
 @app.get("/recommendations/weekly-series")
 def weekly_series(user: User = Depends(require_user)):
     """One curated series of the week. Cached by ISO calendar week so the
     pick stays stable until the user has had time to actually start it."""
-    from recommendations import weekly_series_pick
-    return weekly_series_pick(user.id)
+    from recommendations import weekly_series_pick, woche_mit_passung
+    return woche_mit_passung(user.id, weekly_series_pick(user.id))
 
 
 @app.get("/home/continue-watching")
@@ -1519,9 +2024,17 @@ def continue_watching(user: User = Depends(require_user)):
         sp_rows = s.exec(
             select(SeriesProgress)
             .where(SeriesProgress.user_id == user.id)
-            .where(SeriesProgress.state == "watching")
+            .where(SeriesProgress.state.in_(["watching", "abandoned"]))
         ).all()
         for sp in sp_rows:
+            # "Weg" bei "Weiter oder weg?" heisst: auch hier nicht mehr anbieten.
+            if _coq_entschieden(sp, nur="drop"):
+                continue
+            # Liegengelassen (Sync: ueber 90 Tage nichts) kommt nur hierher, wer
+            # bei "Weiter oder weg?" ausdruecklich "Weitermachen" sagte - sonst
+            # verschwand die Serie nach dem Klick ganz von der Startseite.
+            if sp.state == "abandoned" and not _coq_entschieden(sp, nur="keep"):
+                continue
             ser = s.get(Series, sp.series_id)
             if not ser or not sicht.serie(ser.id):
                 continue
@@ -1619,10 +2132,13 @@ def continue_watching(user: User = Depends(require_user)):
                 continue
 
             # Pick "next" — earliest year among unplayed; tie-breaker by name
-            next_movie = min(
-                unplayed_members,
-                key=lambda x: (x.year if x.year is not None else 9999, x.name),
-            )
+            reihenfolge = lambda x: (x.year if x.year is not None else 9999, x.name)
+            next_movie = min(unplayed_members, key=reihenfolge)
+            # Stelle des Teils in der Reihe, wie auf der Detailseite (gleiche
+            # Sortierung). Bis 12/2026 zeigte die Startseite "gesehene + 1":
+            # wer von Top Gun nur Maverick kannte, sah beim ersten Teil
+            # "Teil 2 von 2".
+            position = sorted(members, key=reihenfolge).index(next_movie) + 1
             items.append({
                 "type": "collection",
                 "id": next_movie.id,                # poster + click target
@@ -1634,6 +2150,7 @@ def continue_watching(user: User = Depends(require_user)):
                 "runtime_min": next_movie.runtime_min,
                 "watched_count": len(played_members),
                 "total_count": len(members),
+                "part_position": position,
                 "progress_pct": int(round(len(played_members) / len(members) * 100)),
                 "last_played": (latest_played_ts.isoformat()
                                 if latest_played_ts else None),
@@ -1641,11 +2158,6 @@ def continue_watching(user: User = Depends(require_user)):
                 "detail_url": f"/movie/{next_movie.id}",
             })
 
-    # Sortierung:
-    #   Position 1: das Item mit dem jüngsten last_played (egal ob Film,
-    #               Sammlung oder Serie) — was du gerade dran bist gehört
-    #               an erste Stelle.
-    #   Position 2..N: alle anderen, stumpf nach AI-Match absteigend.
     try:
         from embeddings import profile_all_similarities
         sims = profile_all_similarities(user.id)
@@ -1662,19 +2174,34 @@ def continue_watching(user: User = Depends(require_user)):
     for it in items:
         it["match_score"] = _match(it)
 
-    if not items:
-        return {"items": []}
+    return {"items": _weiterschauen_ordnen(items)}
 
-    # Pick the single most-recent item; everything else sorted by AI-Match.
-    dated = [it for it in items if it.get("last_played")]
-    if dated:
-        head = max(dated, key=lambda x: x["last_played"])
-        rest = [it for it in items if it is not head]
-    else:
-        head = None
-        rest = items
-    rest.sort(key=lambda x: x.get("match_score", -1), reverse=True)
-    return {"items": ([head] if head else []) + rest}
+
+# Hoechstens so viele Filmreihen hinter den angefangenen Titeln. Wer viele
+# Reihen angefangen hat, bekam sonst eine lange Reihe naechster Teile, und
+# der gerade laufende Film stand zwischen ihnen (Testbericht).
+WEITERSCHAUEN_MAX_REIHEN = 8
+
+
+def _weiterschauen_ordnen(items: list[dict]) -> list[dict]:
+    """Zuerst echt Angefangenes (Film mit Position, laufende Serie), das
+    zuletzt Geschaute vorn; danach die Filmreihen ("Reihen fortsetzen"),
+    ebenfalls nach dem letzten gesehenen Teil und begrenzt.
+
+    Vorher stand nur der juengste Titel vorn, alles andere nach Passung -
+    eine angefangene Folge von gestern landete hinter dem naechsten Teil
+    einer Reihe, die man vor einem Jahr zuletzt gesehen hat. Die Reihen
+    bleiben in derselben Liste (Typ "collection"), die Oberflaeche zeigt sie
+    als eigene Reihe."""
+    def zeit(it: dict) -> str:
+        return it.get("last_played") or ""
+
+    angefangen = [it for it in items if it.get("type") != "collection"]
+    reihen = [it for it in items if it.get("type") == "collection"]
+    # Gleiches Datum (oder keins): die bessere Passung zuerst.
+    angefangen.sort(key=lambda it: (zeit(it), it.get("match_score", -1)), reverse=True)
+    reihen.sort(key=lambda it: (zeit(it), it.get("match_score", -1)), reverse=True)
+    return angefangen + reihen[:WEITERSCHAUEN_MAX_REIHEN]
 
 
 @app.get("/series/{series_id}/episodes")
@@ -1706,6 +2233,8 @@ def get_series_episodes(series_id: str, user: User = Depends(require_user)):
             "played": bool(ud.get("Played")),
             "play_count": int(ud.get("PlayCount") or 0),
             "poster_url": f"/image/{it.get('Id')}",
+            # Einzelne Folge direkt in Jellyfin oeffnen (Testbericht).
+            "play_url": oeffentlicher_link(it.get("Id")) if it.get("Id") else None,
         })
     # Staffel 0 (Specials, Making-of, Recaps) ans Ende: wer die Serie schauen
     # will, soll nicht erst an Bonusmaterial vorbeiscrollen.
@@ -1750,6 +2279,7 @@ def toggle_series_favorite(
         log.warning("Jellyfin series-favorite sync failed for %s/%s: %s",
                     user.jellyfin_username, series_id, e)
         jf_warning = str(e)
+    _vorlauf_verwerfen(user.id)
 
     return {
         "series_id": series_id,
@@ -1840,19 +2370,27 @@ def _datei_bloecke(pfad: str, start: int, laenge: int):
 
 @app.get("/items/{item_id}/trailer")
 def get_trailer(request: Request, item_id: str, user: User = Depends(require_user)):
-    """Liefert den lokalen Trailer des Titels.
+    """Liefert den lokalen Trailer-Clip des Titels.
 
-    Die Bibliothek legt Trailer als ``<Filmordner>/backdrops/trailer.mp4`` ab
-    — 318 der 444 Filme haben einen. Jellyfin indexiert sie nicht, weil der
-    Ordner dort fuer Bilder steht; gefunden werden sie ueber den Dateipfad,
-    den Jellyfin zum Film meldet. Kein Trailer ist ein normaler Zustand.
+    Die Clips liegen als ``<Ordner>/backdrops/trailer.mp4`` neben Film oder
+    Serie (Jellyfin fuehrt sie als Theme-Video; anlegen kann sie
+    trailerclips.py). Gefunden werden sie ueber den Dateipfad, den Jellyfin
+    zum Titel meldet. Kein Trailer ist ein normaler Zustand.
 
-    Bereichsanfragen beantwortet der Endpunkt selbst. Die im Image
-    installierte Starlette 0.38.6 kann das mit ``FileResponse`` noch nicht:
-    sie schickt immer die ganze Datei mit Status 200. Dass Spulen trotzdem
-    klappt, macht der Reverse-Proxy davor — direkt ueber Port 8095 fehlt er,
-    und Safari spielt ein Video ohne 206-Antwort gar nicht erst ab.
+    Im Trailer-Modus "off" antwortet der Endpunkt sofort mit 404 - ohne
+    Jellyfin zu fragen und ohne den Medienordner anzufassen.
+
+    Bereichsanfragen beantwortet der Endpunkt selbst. Das stammt aus der
+    Zeit mit Starlette 0.38.6, deren ``FileResponse`` noch keine Bereiche
+    kannte und immer die ganze Datei mit Status 200 schickte - Spulen klappte
+    nur dank des Reverse-Proxys davor, und Safari spielt ein Video ohne
+    206-Antwort gar nicht erst ab. Starlette 1.x koennte es selbst; der
+    eigene, getestete Weg bleibt, die ganze Datei schickt ``GanzeDatei``
+    (dateiantwort.py), die einen Range-Kopf nicht selbst auswertet.
     """
+    import trailerclips
+    if not trailerclips.abspielen():
+        raise HTTPException(404, _text("kein_trailer"))
     # Die ID geht in eine Jellyfin-Abfrage mit dem Admin-Schluessel. Was keine
     # Jellyfin-ID ist, kann auch keinen Trailer haben - also gleich 404.
     if not ist_item_id(item_id):
@@ -1891,7 +2429,7 @@ def get_trailer(request: Request, item_id: str, user: User = Depends(require_use
         return Response(status_code=416,
                         headers={**kopf, "Content-Range": f"bytes */{groesse}"})
     if bereich is None:
-        return FileResponse(pfad, media_type="video/mp4", headers=kopf)
+        return GanzeDatei(pfad, media_type="video/mp4", headers=kopf)
 
     start, ende = bereich
     laenge = ende - start + 1
@@ -2265,8 +2803,13 @@ def rec_daily(force: bool = False, user: User = Depends(require_user)):
     Returns instantly with a mechanical reason. Call /explain to get an
     optional LLM-written justification (60-150s on CPU).
     """
-    from recommendations import daily_for
-    return daily_for(user.id, use_cache=not force)
+    from recommendations import daily_for, mit_passung
+    import wiedergabelisten
+    antwort = mit_passung(user.id, daily_for(user.id, use_cache=not force))
+    # Neuer Film des Tages (auch "Neuer Vorschlag"): die Liste "Für dich" in
+    # Jellyfin nachziehen - nur wenn eingeschaltet und wirklich geaendert.
+    wiedergabelisten.spaeter(user.id, "fuer_dich")
+    return antwort
 
 
 @app.post("/recommendations/daily/explain")
@@ -2274,6 +2817,345 @@ def rec_daily_explain(user: User = Depends(require_user)):
     """Enhance today's recommendation with an LLM-written reason. Slow (~2min)."""
     from recommendations import explain_daily
     return explain_daily(user.id)
+
+
+# ---------------------------------------------------------------------------
+# Gemeinsam schauen (1.2.0) — siehe gemeinsam.py
+# ---------------------------------------------------------------------------
+
+def _gruppe_fehler(e) -> HTTPException:
+    return HTTPException(e.status, e.text())
+
+
+@app.get("/together/status")
+def together_status(user: User = Depends(require_user)):
+    """Eigene Freischaltung und — nur wenn sie an ist — wer auswaehlbar ist."""
+    import gemeinsam
+    return gemeinsam.status(user.id)
+
+
+class FreigabeRequest(BaseModel):
+    an: bool
+
+
+@app.put("/together/freigabe")
+def together_freigabe(body: FreigabeRequest, user: User = Depends(require_user)):
+    """Bei "Gemeinsam schauen" mitmachen oder nicht. Nur fuer sich selbst."""
+    import gemeinsam
+    return gemeinsam.freigabe_setzen(user.id, body.an)
+
+
+@app.get("/together/recommendations")
+@_mit_sicht
+def together_recommendations(
+        mit: list[int] = Query(...),
+        q: Optional[str] = Query(None, max_length=300),
+        media_type: str = Query("movie", pattern="^(movie|series|any)$"),
+        k: int = Query(8, ge=1, le=20),
+        fuer: Optional[int] = Query(None),
+        user: User = Depends(require_user)):
+    """Vorschlaege fuer die fragende Person und ``mit`` (Konto-IDs, mehrfach
+    angebbar). ``q``: optionale Stimmung. ``media_type`` "any" = Filme und
+    Serien. ``results`` kann leer sein, der Grund steht dann in ``hinweise``.
+    ``fuer``: "Heute ist X dran" (eine Person der Gruppe). Ist die Auswahl
+    "knapp", steht in ``dran``, wer bei den letzten gemeinsamen Abenden am
+    seltensten zum Zug kam (runden.wer_ist_dran)."""
+    import gemeinsam
+    import runden
+    typ = None if media_type == "any" else media_type
+    try:
+        g = gemeinsam.gruppe_laden(user.id, mit)
+        antwort = gemeinsam.vorschlaege(user.id, stimmung=q, media_type=typ, k=k, gruppe=g,
+                                        fuer=fuer)
+    except gemeinsam.GruppeFehler as e:
+        raise _gruppe_fehler(e)
+    antwort["dran"] = None
+    if antwort.get("knapp"):
+        try:
+            d = runden.wer_ist_dran(g)
+        except Exception as e:
+            log.warning("Gemeinsam schauen: Fairness nicht ermittelt: %s", e)
+            d = None
+        if d:
+            p = next(p for p in g.personen if p.id == d["id"])
+            antwort["dran"] = {"id": p.id, "name": p.anrede(), "ich": p.ich, "abende": d["abende"]}
+    # "Zeig mal deinen Lieblingsfilm": nur hier, nie im Chat (gemeinsam.lieblinge).
+    antwort["lieblinge"] = gemeinsam.lieblinge(g, media_type=typ, stimmung=q)
+    return antwort
+
+
+class GemeinsamBegruendungRequest(BaseModel):
+    mit: list[int]
+    ids: list[str]
+
+
+@app.post("/together/explain")
+@_mit_sicht
+def together_explain(body: GemeinsamBegruendungRequest, user: User = Depends(require_user)):
+    """KI-Begruendungen fuer die gezeigten Titel (langsam, je nach Modell
+    bis zu Minuten). Leer, wenn kein Sprachmodell da ist."""
+    import gemeinsam
+    try:
+        return gemeinsam.begruenden(user.id, body.mit, body.ids[:20])
+    except gemeinsam.GruppeFehler as e:
+        raise _gruppe_fehler(e)
+
+
+# --- Wisch- und Veto-Runden (runden.py) -------------------------------------
+
+def _runden_fehler(e) -> HTTPException:
+    return HTTPException(e.status, e.text())
+
+
+class RundeRequest(BaseModel):
+    mit: list[int] = Field(max_length=10)
+    art: str = Field(pattern="^(wischen|veto)$")
+    q: Optional[str] = Field(None, max_length=300)
+    media_type: str = Field("movie", pattern="^(movie|series|any)$")
+
+
+@app.post("/together/runde")
+@_mit_sicht
+def together_runde_starten(body: RundeRequest, user: User = Depends(require_user)):
+    """Wisch- oder Veto-Runde fuer die fragende Person und ``mit`` starten.
+    Eine noch offene eigene Runde endet dabei."""
+    import gemeinsam
+    import runden
+    try:
+        return runden.starten(user.id, body.mit, body.art, stimmung=body.q,
+                              media_type=body.media_type)
+    except gemeinsam.GruppeFehler as e:
+        raise _gruppe_fehler(e)
+    except runden.RundenFehler as e:
+        raise _runden_fehler(e)
+
+
+@app.get("/together/runden")
+def together_runden(user: User = Depends(require_user)):
+    """Offene Runden der Person und eben fertig gewordene (ohne Titel)."""
+    import runden
+    return {"runden": runden.meine(user.id)}
+
+
+@app.get("/together/runde/{runde_id}")
+def together_runde(runde_id: int, user: User = Depends(require_user)):
+    """Eine Runde aus eigener Sicht: Titel, eigene Stimmen, wer fertig ist."""
+    import runden
+    try:
+        return runden.ansicht(user.id, runde_id)
+    except runden.RundenFehler as e:
+        raise _runden_fehler(e)
+
+
+class StimmeRequest(BaseModel):
+    movie_id: str = Field(max_length=64)
+    ja: Optional[bool] = None
+
+
+@app.post("/together/runde/{runde_id}/stimme")
+def together_runde_stimme(runde_id: int, body: StimmeRequest, user: User = Depends(require_user)):
+    """Wischen: Ja/Nein zu einem Titel. Veto: einen Titel streichen."""
+    import gemeinsam
+    import runden
+    try:
+        return runden.abstimmen(user.id, runde_id, body.movie_id, body.ja)
+    except gemeinsam.GruppeFehler as e:
+        raise _gruppe_fehler(e)
+    except runden.RundenFehler as e:
+        raise _runden_fehler(e)
+
+
+@app.post("/together/runde/{runde_id}/beenden")
+def together_runde_beenden(runde_id: int, user: User = Depends(require_user)):
+    """Startende Person: Runde fuer alle beenden. Alle anderen: verlassen."""
+    import runden
+    try:
+        return runden.beenden(user.id, runde_id)
+    except runden.RundenFehler as e:
+        raise _runden_fehler(e)
+
+
+# --- Als gemeinsam gesehen markieren (gemeinsam_gesehen.py) -----------------
+
+def _gesehen_fehler(e) -> HTTPException:
+    return HTTPException(e.status, e.text())
+
+
+class GesehenRequest(BaseModel):
+    mit: list[int] = Field(max_length=10)
+    movie_id: str = Field(max_length=64)
+
+
+@app.post("/together/gesehen")
+def together_gesehen(body: GesehenRequest, user: User = Depends(require_user)):
+    """Film fuer sich als gesehen markieren und an ``mit`` weitergeben. Die
+    Antwort verraet nicht, was die anderen eingestellt haben."""
+    import gemeinsam
+    import gemeinsam_gesehen
+    try:
+        return gemeinsam_gesehen.markieren(user.id, body.mit, body.movie_id)
+    except gemeinsam.GruppeFehler as e:
+        raise _gruppe_fehler(e)
+    except gemeinsam_gesehen.GesehenFehler as e:
+        raise _gesehen_fehler(e)
+
+
+class GesehenZurueckRequest(BaseModel):
+    aktion: str = Field(max_length=64)
+
+
+@app.post("/together/gesehen/zurueck")
+def together_gesehen_zurueck(body: GesehenZurueckRequest, user: User = Depends(require_user)):
+    """Rueckgaengig der markierenden Person (kurz nach dem Markieren)."""
+    import gemeinsam_gesehen
+    try:
+        return gemeinsam_gesehen.aktion_zuruecknehmen(user.id, body.aktion)
+    except gemeinsam_gesehen.GesehenFehler as e:
+        raise _gesehen_fehler(e)
+
+
+@app.get("/together/gesehen")
+def together_gesehen_offen(user: User = Depends(require_user)):
+    """Nachfragen und Hinweise an die angemeldete Person."""
+    import gemeinsam_gesehen
+    return {"eintraege": gemeinsam_gesehen.offene(user.id)}
+
+
+class GesehenAntwortRequest(BaseModel):
+    id: int
+    antwort: str = Field(max_length=16)
+
+
+@app.post("/together/gesehen/antwort")
+def together_gesehen_antwort(body: GesehenAntwortRequest, user: User = Depends(require_user)):
+    """ja / nein auf eine Nachfrage, ok / zurueck auf einen Hinweis."""
+    import gemeinsam_gesehen
+    try:
+        return gemeinsam_gesehen.antworten(user.id, body.id, body.antwort)
+    except gemeinsam_gesehen.GesehenFehler as e:
+        raise _gesehen_fehler(e)
+
+
+# ---------------------------------------------------------------------------
+# Mein Konto (persoenlich.py) - nur die eigenen Einstellungen
+# ---------------------------------------------------------------------------
+
+@app.get("/konto")
+def konto(user: User = Depends(require_user)):
+    import persoenlich
+    import wiedergabelisten
+    return {"einstellungen": persoenlich.einstellungen(user.id),
+            "gemeinsam": bool(getattr(user, "gemeinsam", False)),
+            "listen": wiedergabelisten.uebersicht(user.id)}
+
+
+class JellyfinListenRequest(BaseModel):
+    an: bool
+
+
+@app.put("/konto/jellyfin-listen")
+def konto_jellyfin_listen(body: JellyfinListenRequest, user: User = Depends(require_user)):
+    """"Listen in Jellyfin" an/aus - nur fuer sich selbst. Legt die Listen
+    sofort an bzw. entfernt sie (wiedergabelisten.py)."""
+    import persoenlich
+    import wiedergabelisten
+    try:
+        erg = persoenlich.jellyfin_listen_setzen(user.id, body.an)
+    except LookupError:
+        raise HTTPException(401)
+    erg["listen"] = wiedergabelisten.uebersicht(user.id)
+    return erg
+
+
+class GemeinsamListeRequest(BaseModel):
+    ids: list[str] = Field(..., max_length=40)
+
+
+@app.post("/konto/jellyfin-listen/gemeinsam")
+def konto_jellyfin_liste_gemeinsam(body: GemeinsamListeRequest, user: User = Depends(require_user)):
+    """Knopf bei "Gemeinsam schauen": die gezeigten Filme als Liste in das
+    eigene Jellyfin-Konto. Uebernommen wird nur, was die Person sehen darf."""
+    import wiedergabelisten
+    try:
+        return wiedergabelisten.gemeinsam_uebernehmen(user.id, body.ids)
+    except wiedergabelisten.NichtEingeschaltet:
+        raise HTTPException(409, _text("listen_aus"))
+    except jellyfin.NichtEingerichtet:
+        raise
+    except (httpx.HTTPError, wiedergabelisten.ListenFehler) as e:
+        log.warning("Liste Gemeinsam fuer user=%s nicht geschrieben: %s", user.id, e)
+        raise HTTPException(502, _text("listen_jellyfin"))
+
+
+class KontoEinstellungenRequest(BaseModel):
+    gesehen_markieren: Optional[str] = Field(None, pattern="^(fragen|immer|nie)$")
+    lieblinge_zeigen: Optional[bool] = None
+
+
+@app.put("/konto/einstellungen")
+def konto_einstellungen(body: KontoEinstellungenRequest, user: User = Depends(require_user)):
+    import persoenlich
+    try:
+        return {"einstellungen": persoenlich.setzen(user.id, body.gesehen_markieren,
+                                                    body.lieblinge_zeigen)}
+    except LookupError:
+        raise HTTPException(401)
+
+
+# --- Kennenlernen (kennenlernen.py) -------------------------------------------
+
+@app.get("/konto/kennenlernen")
+def konto_kennenlernen(user: User = Depends(require_user)):
+    """Gespeichertes Ergebnis (oder null) und wohin Antworten gingen
+    (Anbietername, lokal?) - fuer den Hinweis vor dem Interview."""
+    import kennenlernen
+    return {"ergebnis": kennenlernen.laden(user.id), "ki": kennenlernen.ki_info()}
+
+
+class KennenlernenAntworten(BaseModel):
+    lieblinge: str = Field("", max_length=500)
+    nogos: str = Field("", max_length=500)
+    kinder: str = Field("", max_length=500)
+
+
+@app.post("/konto/kennenlernen/vorschau")
+def konto_kennenlernen_vorschau(body: KennenlernenAntworten, user: User = Depends(require_user)):
+    """Antworten auswerten (ein Modellaufruf). Gespeichert wird nichts."""
+    import kennenlernen
+    try:
+        return kennenlernen.auswerten(user.id, body.model_dump())
+    except kennenlernen.KennenlernenFehler as e:
+        raise HTTPException(e.status, e.text())
+
+
+class KennenlernenTitel(BaseModel):
+    id: str = Field(max_length=64)
+    media_type: str = Field("movie", pattern="^(movie|series)$")
+
+
+class KennenlernenErgebnis(BaseModel):
+    genres: list[str] = Field(default_factory=list, max_length=20)
+    titel: list[KennenlernenTitel] = Field(default_factory=list, max_length=20)
+    nogos: list[str] = Field(default_factory=list, max_length=20)
+    kinder: bool = False
+    kinder_alter: Optional[int] = Field(None, ge=0, le=18)
+
+
+@app.put("/konto/kennenlernen")
+def konto_kennenlernen_speichern(body: KennenlernenErgebnis, user: User = Depends(require_user)):
+    """Bestaetigte Vorschau speichern (wird erneut geprueft)."""
+    import kennenlernen
+    try:
+        return {"ergebnis": kennenlernen.speichern(user.id, body.model_dump())}
+    except LookupError:
+        raise HTTPException(401)
+
+
+@app.delete("/konto/kennenlernen")
+def konto_kennenlernen_loeschen(user: User = Depends(require_user)):
+    import kennenlernen
+    kennenlernen.loeschen(user.id)
+    return {"ergebnis": None}
 
 
 @app.get("/recommendations/missing")
@@ -2286,6 +3168,14 @@ def rec_missing(user: User = Depends(require_user)):
     """
     from missing import missing_for
     return missing_for(user.id)
+
+
+@app.get("/recommendations/angefragt")
+def rec_angefragt(user: User = Depends(require_user)):
+    """„Von dir angefragt": in Seerr angefragte Titel, die jetzt da sind und
+    noch nicht gesehen. Nur die eigenen; ohne Seerr leer (seerr.py)."""
+    import seerr
+    return {"aktiv": seerr.aktiv(), "items": seerr.von_dir(user.id, texte.aktuell())}
 
 
 @app.get("/recommendations/similar/{movie_id}")
@@ -2402,6 +3292,8 @@ def search_episode(
 class ChatRequest(BaseModel):
     message: str
     history: list[dict] = []
+    # Gemeinsam schauen: Konto-IDs der Mitschauenden. Leer = Einzelchat.
+    mit: list[int] = []
 
 
 @app.post("/chat")
@@ -2414,7 +3306,18 @@ def do_chat(body: ChatRequest, user: User = Depends(require_user)):
     """
     from chat_engine import start_turn, stream_assistant
 
-    row_id = start_turn(user.id, body.message)
+    mit: list[int] = []
+    if body.mit:
+        # Vor dem Start pruefen: ein Fehler soll als Antwort mit Status kommen,
+        # nicht als Text mitten im Chat-Verlauf. Der Faden laedt die Gruppe
+        # danach selbst (und prueft dabei noch einmal).
+        import gemeinsam
+        try:
+            mit = [u.id for u in gemeinsam.pruefen(user.id, body.mit)[1]]
+        except gemeinsam.GruppeFehler as e:
+            raise _gruppe_fehler(e)
+
+    row_id = start_turn(user.id, body.message, mit=mit)
 
     def sse_generator():
         # Emit the assistant row id upfront so the client can /chat/resume it
@@ -2428,7 +3331,7 @@ def do_chat(body: ChatRequest, user: User = Depends(require_user)):
                     yield ": warten\n\n"
                     continue
                 yield f"data: {json.dumps({'text': delta})}\n\n"
-            yield 'data: {"done": true}\n\n'
+            yield _chat_fertig(user.id, row_id)
         except Exception as e:
             yield f"data: {json.dumps({'error': str(e)})}\n\n"
 
@@ -2440,6 +3343,21 @@ def do_chat(body: ChatRequest, user: User = Depends(require_user)):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+def _chat_fertig(user_id: int, row_id: int) -> str:
+    """Letztes SSE-Ereignis einer Antwort: "done", bei fertiger Antwort mit
+    den Titel-Links (chat_engine.titel_links) - die Oberflaeche macht die
+    Titel damit anklickbar."""
+    from chat_engine import _read_row, titel_links
+    links = {}
+    try:
+        row = _read_row(row_id)
+        if row and row.status == "complete" and row.content:
+            links = titel_links(user_id, [row.content])[0]
+    except Exception as e:
+        log.warning("Titel-Links fuer Antwort %s nicht berechnet: %s", row_id, e)
+    return f"data: {json.dumps({'done': True, 'links': links})}\n\n"
 
 
 @app.get("/chat/resume/{row_id}")
@@ -2456,7 +3374,7 @@ def do_chat_resume(row_id: int, user: User = Depends(require_user)):
         if row.content:
             yield f"data: {json.dumps({'text': row.content})}\n\n"
         if row.status == "complete":
-            yield 'data: {"done": true}\n\n'
+            yield _chat_fertig(user.id, row_id)
             return
         try:
             for delta in stream_assistant(row_id):
@@ -2464,7 +3382,7 @@ def do_chat_resume(row_id: int, user: User = Depends(require_user)):
                     yield ": warten\n\n"
                     continue
                 yield f"data: {json.dumps({'text': delta})}\n\n"
-            yield 'data: {"done": true}\n\n'
+            yield _chat_fertig(user.id, row_id)
         except Exception as e:
             yield f"data: {json.dumps({'error': str(e)})}\n\n"
 
@@ -2501,12 +3419,17 @@ def do_chat_preload(user: User = Depends(require_user)):
     """Return the user's pre-computed chip-answers (Phase 6 preload).
 
     Frontend uses this to render the suggestion chips with instant answers
-    instead of waiting 60-120 s for the LLM on click. Answers older than 48 h
-    are omitted (the nightly cron refreshes them daily).
+    instead of waiting for the LLM on click. Answers older than
+    chat_engine.VORLAUF_FRISCH_STUNDEN (24 h) count as stale (the nightly
+    cron refreshes them daily); benutzt werden sie ueber /chat/preload/use.
     """
     from database import ChatPreload
-    from datetime import timedelta
-    cutoff = datetime.utcnow() - timedelta(hours=48)
+    from chat_engine import vorlauf_frisch
+    # Solange ein Abgleich mit Jellyfin aussteht, keine: eine Antwort von
+    # davor (bis 1.2.0 galt ohne Abgleich kein Filter) koennte gesperrte
+    # Titel nennen. Der erste Abgleich verwirft sie ohnehin.
+    if sichtbarkeit.ausstehend(user.id):
+        return {"items": []}
     with get_session() as s:
         rows = s.exec(
             select(ChatPreload).where(ChatPreload.user_id == user.id)
@@ -2518,11 +3441,29 @@ def do_chat_preload(user: User = Depends(require_user)):
                 "prompt": r.prompt,
                 "answer": r.answer,
                 "created_at": r.created_at.isoformat(),
-                "fresh": r.created_at >= cutoff,
+                "fresh": vorlauf_frisch(r),
             }
             for r in rows
         ]
     }
+
+
+class VorlaufRequest(BaseModel):
+    key: str
+    prompt: str
+
+
+@app.post("/chat/preload/use")
+def do_chat_preload_use(body: VorlaufRequest, user: User = Depends(require_user)):
+    """Eine vorberechnete Antwort benutzen: Frage und Antwort landen im
+    Chat-Verlauf (damit Rueckfragen Zusammenhang haben). 404, wenn es keine
+    frische Antwort zu genau dieser Frage gibt — dann fragt die Seite live."""
+    from chat_engine import vorlauf_uebernehmen, titel_links
+    erg = vorlauf_uebernehmen(user.id, body.key, body.prompt)
+    if not erg:
+        raise HTTPException(404)
+    erg["links"] = titel_links(user.id, [erg["answer"] or ""])[0]
+    return erg
 
 
 # ---------------------------------------------------------------------------

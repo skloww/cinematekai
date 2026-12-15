@@ -59,6 +59,7 @@
       title: t('discover.bekanntTitel'),
       options: [
         { value: 'unseen',   label: t('discover.bekanntNeu'),        sub: t('discover.bekanntNeuSub') },
+        { value: 'recent',   label: t('discover.bekanntFrisch'),     sub: t('discover.bekanntFrischSub') },
         { value: 'classic',  label: t('discover.bekanntKlassiker'),  sub: t('discover.bekanntKlassikerSub') },
         { value: 'surprise', label: t('discover.bekanntUeberrasch'), sub: t('discover.bekanntUeberraschSub') },
       ],
@@ -70,6 +71,10 @@
         { value: 'alone',   label: t('discover.begleitungAllein'),  sub: t('discover.begleitungAlleinSub') },
         { value: 'partner', label: t('discover.begleitungPartner'), sub: t('discover.begleitungPartnerSub') },
         { value: 'friends', label: t('discover.begleitungFreunde'), sub: t('discover.begleitungFreundeSub') },
+        /* Harte Altersgrenze im Backend (FSK 6 bzw. 12), nicht nur ein Wort
+           im Suchtext. */
+        { value: 'kids',    label: t('discover.begleitungKinder'),  sub: t('discover.begleitungKinderSub') },
+        { value: 'teens',   label: t('discover.begleitungJugend'),  sub: t('discover.begleitungJugendSub') },
       ],
     },
     {
@@ -92,6 +97,10 @@
         { value: 'Science Fiction', label: t('discover.genreSciFi') },
         { value: 'Horror',     label: t('discover.genreHorror') },
         { value: 'Liebesfilm', label: t('discover.genreRomantik') },
+        { value: 'Krimi',      label: t('discover.genreKrimi') },
+        { value: 'Animation',  label: t('discover.genreAnimation') },
+        { value: 'Familie',    label: t('discover.genreFamilie') },
+        { value: 'Dokumentarfilm', label: t('discover.genreDoku') },
       ],
     },
   ]);
@@ -188,7 +197,8 @@
       <h3>{current.title}</h3>
       <div class="kacheln">
         {#each current.options as opt}
-          <button class="mood" onclick={() => pick(current.key, opt.value)}>
+          <button class="mood" onclick={() => pick(current.key, opt.value)}
+                  aria-label={opt.sub ? `${opt.label}: ${opt.sub}` : opt.label}>
             <b>{opt.label}</b>
             {#if opt.sub}<i>{opt.sub}</i>{/if}
           </button>
@@ -216,6 +226,14 @@
   {:else if results}
     <section class="treffer">
       <h3 class="abschnitt">{t('discover.dreiVorschlaege')}</h3>
+      {#if results.genre_gelockert}
+        {@const g = QUESTIONS.find((f) => f.key === 'genre')?.options.find((o) => o.value === answers.genre)?.label ?? answers.genre}
+        <p class="gelockert" role="status">
+          {['kids', 'teens'].includes(answers.company)
+            ? t('discover.genreGelockertAlter', { genre: g })
+            : t('discover.genreGelockert', { genre: g })}
+        </p>
+      {/if}
       <div class="gitter">
         {#each results.results as r (r.movie_id)}
           <article class="vorschlag">
@@ -244,6 +262,10 @@
 </main>
 
 <style>
+  .gelockert {
+    margin: 0 0 var(--s-4); max-width: var(--lese);
+    font-size: 14px; line-height: 1.55; color: var(--text-muted);
+  }
   main {
     max-width: 900px; margin: 0 auto;
     padding: var(--s-6) var(--s-7) var(--s-9);
