@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-16
+
+### Security
+- Vite 6.4.5 -> 6.4.6, which fixes an advisory published on the day of 1.3.1 (arbitrary code execution through a
+  crafted request to a network-exposed development server; it only applies when the Vite development server is
+  started with `--host`). CinematekAI uses Vite only to build the web interface: the image contains neither Node nor a
+  development server, so nothing in a running installation was affected.
+- Still open, unchanged from 1.3.1: the SvelteKit advisories that are only fixed in version 3 (see below).
+
 ## [1.3.1] - 2026-12-16
 
 ### Security
