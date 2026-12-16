@@ -10,7 +10,7 @@
 # and open http://<your-server>:8095 in the browser.
 services:
   cinematekai:
-    image: ghcr.io/skaski04/cinematekai:latest
+    image: ghcr.io/skloww/cinematekai:latest
     # To build the image yourself from this repository instead of pulling it,
     # uncomment the next line and start with "docker compose up -d --build".
     # build: .

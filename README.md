@@ -165,7 +165,7 @@ and a Seerr address.
 With `docker run`:
 
 ```bash
-docker run -d --name cinematekai --restart unless-stopped -p 8095:8095 -v ./data:/app/data ghcr.io/skaski04/cinematekai:latest
+docker run -d --name cinematekai --restart unless-stopped -p 8095:8095 -v ./data:/app/data ghcr.io/skloww/cinematekai:latest
 ```
 
 Or with Compose - clone or download this repository, then, in the folder with `docker-compose.yml`:
@@ -283,7 +283,7 @@ With `docker run`: fetch the new image, remove the old container and start it ag
 the quick start (your data in `./data` stays):
 
 ```bash
-docker pull ghcr.io/skaski04/cinematekai:latest
+docker pull ghcr.io/skloww/cinematekai:latest
 ```
 
 ```bash

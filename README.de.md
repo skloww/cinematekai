@@ -171,7 +171,7 @@ deiner Sammlung“) und eine Seerr-Adresse.
 Mit `docker run`:
 
 ```bash
-docker run -d --name cinematekai --restart unless-stopped -p 8095:8095 -v ./data:/app/data ghcr.io/skaski04/cinematekai:latest
+docker run -d --name cinematekai --restart unless-stopped -p 8095:8095 -v ./data:/app/data ghcr.io/skloww/cinematekai:latest
 ```
 
 Oder mit Compose - dieses Repository klonen oder herunterladen und im Ordner mit der `docker-compose.yml`:
@@ -295,7 +295,7 @@ Mit `docker run`: neues Image holen, alten Container entfernen und mit demselben
 starten (deine Daten in `./data` bleiben):
 
 ```bash
-docker pull ghcr.io/skaski04/cinematekai:latest
+docker pull ghcr.io/skloww/cinematekai:latest
 ```
 
 ```bash
