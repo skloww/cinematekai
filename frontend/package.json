@@ -1,6 +1,6 @@
 {
   "name": "cinematekai-frontend",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "type": "module",
   "scripts": {
     "dev": "vite dev",
@@ -8,11 +8,11 @@
     "preview": "vite preview"
   },
   "devDependencies": {
-    "@sveltejs/adapter-static": "^3.0.10",
-    "@sveltejs/kit": "^2.70.3",
+    "@sveltejs/adapter-static": "^3.0.11",
+    "@sveltejs/kit": "^2.70.4",
     "@sveltejs/vite-plugin-svelte": "^5.1.1",
     "svelte": "^5.57.2",
-    "vite": "^6.4.4"
+    "vite": "^6.4.5"
   },
   "//": "overrides.cookie: SvelteKit 2 haengt bis zur letzten 2.x-Version an cookie ^0.6.0 (GHSA-pxg6-pf52-xh8x, behoben in 0.7.0). 0.7 hat dieselbe API (parse/serialize) und prueft nur Namen, Pfad und Domain strenger. Entfernen, sobald SvelteKit selbst cookie >= 0.7 mitbringt (erst SvelteKit 3).",
   "overrides": {

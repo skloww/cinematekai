@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-16
+
+### Security
+- Closes the open dependency advisories that have a fix within the current major versions: `opentelemetry-api`
+  1.45.1 -> 1.45.2 (denial of service through quadratic-time parsing of a `traceparent` header; tracing is switched
+  off in CinematekAI, so no such header is parsed) and the build tools SvelteKit 2.70.4, Vite 6.4.5 and
+  adapter-static 3.0.11. The build tools only run while the web interface is built; the image contains no Node.
+- Still open: SvelteKit advisories that are only fixed in version 3 (remote-function forms, enhanced form submissions,
+  headers of prerendered pages). CinematekAI uses none of these features (the interface is a static single-page app,
+  `ssr` and `prerender` are off, there are no server forms), and SvelteKit does not run in the image. Version 3
+  needs Vite 8 and a newer Svelte plugin, so it follows with a larger update of the build tools.
+
 ## [1.3.0] - 2026-12-11
 
 Coming from 1.1.0: 1.2.0 was not published on its own, so this release also brings everything listed under 1.2.0

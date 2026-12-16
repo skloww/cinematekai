@@ -8,7 +8,7 @@ fastapi==0.162.0
 # Schnittstelle, ohne SDK und Exporter - main.py schaltet die Telemetrie
 # trotzdem ausdruecklich ab) und annotated-doc. Fest, damit nicht jeder Bau
 # die gerade neueste Version nimmt; Versionen wie beim Update (11/2026).
-opentelemetry-api==1.45.1
+opentelemetry-api==1.45.2
 annotated-doc==0.0.5
 # starlette steht seitdem selbst hier: fastapi begrenzt es nicht mehr nach
 # oben, ohne Nummer naehme jeder Bau die gerade neueste Version.

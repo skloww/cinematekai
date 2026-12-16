@@ -17,7 +17,7 @@ log = logging.getLogger("cinematekai.config")
 # und "1.0" in den Jellyfin-Koepfen, "0.1.0" in frontend/package.json), und
 # keine davon passte zur veroeffentlichten Version. Nur frontend/package.json
 # fuehrt sie fuer npm noch einmal - beim naechsten Release beide anheben.
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 
 # Umgebungsvariablen heissen CINEMATEKAI_*. Die alten CINEAI_*-Namen werden
